@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-load",
   "name": "Agent Load",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Shows CPU, GPU and memory per project or bot, who is waiting and for how long, and what each agent is doing. Optionally shares build and emulator slots in a fair order. Lets you pause, slow down or stop work started by Orca bots with a click. macOS only.",
   "author": {
     "name": "Jin (jinjin9876)"
@@ -12,27 +12,27 @@
   "homepage": "https://github.com/jinjin9876/orca-agent-load",
   "icon": "assets/icon.png",
   "cover": {
-    "path": "assets/cover.png",
+    "path": "assets/cover.webp",
     "alt": "Agent Load panel in dark and light themes, showing CPU, GPU and memory use of the whole Mac and per project or bot"
   },
   "screenshots": [
     {
-      "path": "assets/screenshot-now.png",
+      "path": "assets/screenshot-now.webp",
       "alt": "The Now tab in dark and light themes: CPU, GPU and memory tiles with a history line, and expandable rows per bot with their processes",
       "caption": "Now: who is using the Mac"
     },
     {
-      "path": "assets/screenshot-queue.png",
+      "path": "assets/screenshot-queue.webp",
       "alt": "The Queue tab in dark and light themes: slot counts for emulators, builds, quick lane and UI tests, and the order choice",
       "caption": "Queue: slots and order"
     },
     {
-      "path": "assets/screenshot-jobs.png",
+      "path": "assets/screenshot-jobs.webp",
       "alt": "The Jobs tab in dark and light themes: agent jobs with state, run time, last message and a progress bar",
       "caption": "Jobs: every agent job"
     },
     {
-      "path": "assets/screenshot-storage.png",
+      "path": "assets/screenshot-storage.webp",
       "alt": "The Storage tab in dark and light themes: free disk space and finished work folders and branches marked as can go or kept, with a Remove selected button",
       "caption": "Storage: reclaim disk space safely"
     }
