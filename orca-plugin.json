@@ -1,0 +1,116 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-load",
+  "name": "Agent Load",
+  "version": "1.0.0",
+  "description": "Shows CPU, GPU and memory per project or bot, who is waiting and for how long, and what each agent is doing. Optionally shares build and emulator slots in a fair order. Lets you pause, slow down or stop work started by Orca bots with a click. macOS only.",
+  "author": {
+    "name": "Jin (jinjin9876)"
+  },
+  "license": "Apache-2.0",
+  "repository": "https://github.com/jinjin9876/orca-agent-load",
+  "homepage": "https://github.com/jinjin9876/orca-agent-load",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Agent Load panel in dark and light themes, showing CPU, GPU and memory use of the whole Mac and per project or bot"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-now.png",
+      "alt": "The Now tab in dark and light themes: CPU, GPU and memory tiles with a history line, and expandable rows per bot with their processes",
+      "caption": "Now: who is using the Mac"
+    },
+    {
+      "path": "assets/screenshot-queue.png",
+      "alt": "The Queue tab in dark and light themes: slot counts for emulators, builds, quick lane and UI tests, and the order choice",
+      "caption": "Queue: slots and order"
+    },
+    {
+      "path": "assets/screenshot-jobs.png",
+      "alt": "The Jobs tab in dark and light themes: agent jobs with state, run time, last message and a progress bar",
+      "caption": "Jobs: every agent job"
+    },
+    {
+      "path": "assets/screenshot-storage.png",
+      "alt": "The Storage tab in dark and light themes: free disk space and finished work folders and branches marked as can go or kept, with a Remove selected button",
+      "caption": "Storage: reclaim disk space safely"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agent-load",
+        "title": "Agent Load",
+        "icon": "gauge",
+        "entry": "src/panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "load",
+        "text": "CPU",
+        "icon": "gauge"
+      }
+    ],
+    "settings": [
+      {
+        "key": "statusBar.visible",
+        "title": "Show in the status bar",
+        "description": "Shows CPU use and how many jobs are waiting in the status bar. Turning this off only hides it; the record the plugin keeps while the panel is closed continues.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notify.busy",
+        "title": "Notify when the Mac stays busy",
+        "description": "Sends a desktop notification when the Mac has been busy for 30 minutes, with the owners using the most. At most once every 6 hours.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notify.disk",
+        "title": "Notify when free disk space is low",
+        "description": "Sends a desktop notification when free disk space drops below the limit below. At most once every 6 hours.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "disk.pct",
+        "title": "Low disk space limit (% of the disk)",
+        "description": "Free disk space counts as low below this share of the disk or the size below, whichever is larger.",
+        "type": "number",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 50
+      },
+      {
+        "key": "disk.gb",
+        "title": "Low disk space limit (GB)",
+        "description": "Free disk space counts as low below this size or the share above, whichever is larger.",
+        "type": "number",
+        "default": 20,
+        "minimum": 1,
+        "maximum": 1000
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

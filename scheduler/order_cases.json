@@ -1,0 +1,103 @@
+[
+  {
+    "name": "first come: earlier join first, then smaller pid, separately per kind",
+    "now": 1796190000,
+    "settings": {"preset": "fifo", "priority": [], "focus": null, "projects": {}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 13, "kind": "emulator", "project": "demo-board", "since": 1796189900, "est": 5, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "emulator", "project": "demo-ios", "since": 1796189900, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 11, "kind": "emulator", "project": "-", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 14, "kind": "build", "project": "demo-board", "since": 1796189950, "est": null, "reason": "WAIT_TURN"}
+    ],
+    "expected": {"emulator": [11, 12, 13], "build": [14]}
+  },
+  {
+    "name": "shortest first: unknown counts as 30 minutes, ties by arrival",
+    "now": 1796190000,
+    "settings": {"preset": "short", "priority": [], "focus": null, "projects": {}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "A", "since": 1796189000, "est": 40, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "B", "since": 1796189100, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "C", "since": 1796189050, "est": 30, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 14, "kind": "build", "project": "D", "since": 1796189900, "est": 5, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [14, 13, 12, 11]}
+  },
+  {
+    "name": "rotating projects: those that never got one, then longest ago; -auto is the same project; per kind",
+    "now": 1796190000,
+    "settings": {"preset": "rotate", "priority": [], "focus": null, "projects": {}},
+    "lastOk": {"build": {"A": 1796189500, "B": 1796180000}, "emulator": {"A": 1796170000, "B": 1796189000}},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "A-auto", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "B", "since": 1796189600, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "C", "since": 1796189900, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 14, "kind": "emulator", "project": "B", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 15, "kind": "emulator", "project": "A", "since": 1796189600, "est": null, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [13, 12, 11], "emulator": [15, 14]}
+  },
+  {
+    "name": "my priority: list order; unlisted or unknown projects last",
+    "now": 1796190000,
+    "settings": {"preset": "priority", "priority": ["alpha", "epsilon"], "focus": null, "projects": {"demo-ios": "alpha", "demo-board": "epsilon", "demo-grid": "beta"}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "Unknown", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "demo-grid", "since": 1796189100, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "bot:epsilon", "since": 1796189200, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 14, "kind": "build", "project": "demo-ios-auto", "since": 1796189300, "est": null, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [14, 13, 11, 12]}
+  },
+  {
+    "name": "names with spaces: tickets write _, so spaces in projects and bot names become _ before comparing",
+    "now": 1796190000,
+    "settings": {"preset": "priority", "priority": ["my bot", "epsilon"], "focus": null, "projects": {"My App": "epsilon"}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "Unknown", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "My_App", "since": 1796189100, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "bot:my_bot", "since": 1796189200, "est": null, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [13, 12, 11]}
+  },
+  {
+    "name": "favour one bot: that bot first, the rest by arrival",
+    "now": 1796190000,
+    "settings": {"preset": "focus", "priority": [], "focus": "epsilon", "projects": {"demo-board": "epsilon"}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "B", "since": 1796189100, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "A", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "demo-board", "since": 1796189900, "est": null, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [13, 12, 11]}
+  },
+  {
+    "name": "no bot chosen to favour: by arrival",
+    "now": 1796190000,
+    "settings": {"preset": "focus", "priority": [], "focus": null, "projects": {}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "B", "since": 1796189100, "est": null, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "A", "since": 1796189000, "est": null, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [12, 11]}
+  },
+  {
+    "name": "over 30 minutes: first in any preset, several by arrival, exactly 1800 seconds counts",
+    "now": 1796190000,
+    "settings": {"preset": "focus", "priority": [], "focus": "epsilon", "projects": {"demo-board": "epsilon"}},
+    "lastOk": {},
+    "tickets": [
+      {"version": 1, "pid": 11, "kind": "build", "project": "demo-board", "since": 1796189900, "est": 1, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 12, "kind": "build", "project": "A", "since": 1796188200, "est": 90, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 13, "kind": "build", "project": "B", "since": 1796188201, "est": 1, "reason": "WAIT_COUNT"},
+      {"version": 1, "pid": 14, "kind": "build", "project": "C", "since": 1796187000, "est": 90, "reason": "WAIT_COUNT"}
+    ],
+    "expected": {"build": [14, 12, 11, 13]}
+  }
+]
