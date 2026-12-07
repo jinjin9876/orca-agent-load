@@ -1,0 +1,39 @@
+900 records, 492 waits
+demo-grid emulator: 42 waits, 375 min in total, longest 58 min, 5 over 30 min, cut in on 7 times, 40 ended without a slot
+demo-ios build: 41 waits, 182 min in total, longest 57 min, 2 over 30 min, cut in on 8 times, 38 ended without a slot
+demo-grid build: 34 waits, 281 min in total, longest 57 min, 4 over 30 min, cut in on 9 times, 30 ended without a slot
+demo-ios emulator: 44 waits, 205 min in total, longest 49 min, 1 over 30 min, cut in on 6 times, 43 ended without a slot
+demo-atlas emulator: 45 waits, 179 min in total, longest 41 min, 1 over 30 min, cut in on 5 times, 39 ended without a slot
+- test: 16 waits, 49 min in total, longest 30 min, 1 over 30 min, cut in on 2 times, 16 ended without a slot
+demo-atlas build: 35 waits, 188 min in total, longest 28 min, 0 over 30 min, cut in on 10 times, 33 ended without a slot
+demo-atlas headless: 11 waits, 26 min in total, longest 26 min, 0 over 30 min, cut in on 0 times, 11 ended without a slot
+demo-ios test: 23 waits, 41 min in total, longest 19 min, 0 over 30 min, cut in on 4 times, 23 ended without a slot
+demo-ios headless: 10 waits, 18 min in total, longest 18 min, 0 over 30 min, cut in on 1 times, 9 ended without a slot
+demo-ios worker: 15 waits, 38 min in total, longest 18 min, 0 over 30 min, cut in on 0 times, 14 ended without a slot
+demo-atlas test: 22 waits, 39 min in total, longest 17 min, 0 over 30 min, cut in on 0 times, 21 ended without a slot
+demo-atlas worker: 12 waits, 37 min in total, longest 16 min, 0 over 30 min, cut in on 0 times, 10 ended without a slot
+- worker: 18 waits, 15 min in total, longest 15 min, 0 over 30 min, cut in on 2 times, 17 ended without a slot
+- quick: 7 waits, 15 min in total, longest 15 min, 0 over 30 min, cut in on 0 times, 7 ended without a slot
+bot:theta test: 13 waits, 29 min in total, longest 13 min, 0 over 30 min, cut in on 1 times, 13 ended without a slot
+bot:theta worker: 11 waits, 12 min in total, longest 12 min, 0 over 30 min, cut in on 1 times, 11 ended without a slot
+bot:theta headless: 9 waits, 11 min in total, longest 6 min, 0 over 30 min, cut in on 1 times, 9 ended without a slot
+demo-grid worker: 8 waits, 1 min in total, longest 1 min, 0 over 30 min, cut in on 0 times, 8 ended without a slot
+demo-grid headless: 13 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 1 times, 13 ended without a slot
+demo-grid quick: 11 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 0 times, 11 ended without a slot
+bot:theta quick: 11 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 0 times, 11 ended without a slot
+demo-grid test: 13 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 2 times, 13 ended without a slot
+demo-atlas quick: 6 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 0 times, 6 ended without a slot
+- headless: 13 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 0 times, 13 ended without a slot
+demo-ios quick: 9 waits, 0 min in total, longest 0 min, 0 over 30 min, cut in on 0 times, 9 ended without a slot
+quick lane: {'DONE': 24, 'OK_NORMAL': 17, 'OK_QUICK': 47, 'TIMEOUT': 14}
+10 longest waits:
+  12-04 17:00 demo-grid emulator 58 min, cut in on 0 times {'WAIT_LOAD': 5, 'WAIT_COUNT': 3}
+  12-03 13:15 demo-ios build 57 min, cut in on 2 times {'WAIT_LOAD': 3, 'WAIT_PROJ': 1, 'WAIT_COUNT': 2}
+  12-04 02:15 demo-grid build 57 min, cut in on 1 times {'WAIT_LOAD': 3, 'WAIT_COUNT': 2, 'WAIT_PROJ': 2}
+  12-04 19:48 demo-ios emulator 49 min, cut in on 1 times {'WAIT_LOAD': 3, 'WAIT_COUNT': 2}
+  12-03 13:31 demo-grid build 48 min, cut in on 0 times {'WAIT_COUNT': 3, 'WAIT_LOAD': 1}
+  12-04 05:35 demo-grid emulator 45 min, cut in on 1 times {'WAIT_LOAD': 1, 'WAIT_COUNT': 3}
+  12-04 14:42 demo-atlas emulator 41 min, cut in on 0 times {'WAIT_COUNT': 1, 'WAIT_PROJ': 1, 'WAIT_LOAD': 2}
+  12-02 17:49 demo-grid build 39 min, cut in on 1 times {'WAIT_LOAD': 1, 'WAIT_COUNT': 2}
+  12-03 17:44 demo-grid emulator 35 min, cut in on 0 times {'WAIT_COUNT': 2, 'WAIT_LOAD': 2}
+  12-03 10:07 demo-grid build 35 min, cut in on 1 times {'WAIT_COUNT': 2, 'WAIT_LOAD': 2}
