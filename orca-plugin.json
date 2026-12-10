@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-load",
   "name": "Agent Load",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Shows CPU, GPU and memory per project or bot, who is waiting and for how long, and what each agent is doing. Optionally shares build and emulator slots in a fair order. Lets you pause, slow down or stop work started by Orca bots with a click. macOS only.",
   "author": {
     "name": "Jin (jinjin9876)"
