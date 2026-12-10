@@ -91,8 +91,86 @@ test('Storage tab: with nothing selected there is no bottom bar or confirm; sele
 test('Storage tab: the work folder heading has counts, total and "select all"', () => {
   const html = screen()
   assert.ok(plain(html).includes('지워도 돼요 2 · 남겨요 3 · '))
-  assert.ok(plain(html).includes('지워도 되는 것 모두 고르기'))
-  assert.ok(plain(screen({ picked: ['wt:a', 'wt:b'] })).includes('모두 고르지 않기'))
+  assert.ok(plain(html).includes('지워도 되는 작업 폴더 모두 고르기'))
+  assert.ok(plain(screen({ picked: ['wt:a', 'wt:b'] })).includes('작업 폴더 모두 고르지 않기'))
+})
+
+/** the select-all button of one section (its opening tag), or '' when none is drawn */
+const allBtn = (html: string, group: string) => tag(html, `space:all:${group}`)
+/** the text of the repository group row of finished branches */
+const repoRow = (html: string, repo: string) => plain(html.match(new RegExp(`data-k="space:repoBtn:${repo}"[\\s\\S]*?</button>`))?.[0] ?? '')
+
+test('Storage tab: every section with something removable has its own select-all button, same look, scoped by its label', () => {
+  const html = screen()
+  for (const group of ['worktree', 'branch', 'tmp']) {
+    const btn = allBtn(html, group)
+    assert.ok(btn.includes('class="btn sp-all"') && btn.includes('data-act="space-all"') && btn.includes(`data-value="${group}"`), group)
+    assert.equal(btn.includes('aria-disabled'), false, group)
+  }
+  const t = plain(html)
+  for (const label of ['지워도 되는 작업 폴더 모두 고르기', '지워도 되는 브랜치 모두 고르기', '지워도 되는 임시 폴더 모두 고르기']) assert.equal(t.split(label).length - 1, 1, label)
+  // cache rows are not selectable and have no select-all
+  assert.equal(allBtn(html, 'cache'), '')
+  assert.equal((html.match(/data-act="space-all"/g) ?? []).length, 3)
+  // each button sits in its own section header, before that section's rows
+  assert.match(html, /data-k="space:worktrees"[\s\S]*data-k="space:all:worktree"[\s\S]*data-k="space:branches"[\s\S]*data-k="space:all:branch"[\s\S]*data-k="space:tmp"[\s\S]*data-k="space:all:tmp"/)
+})
+
+test('Storage tab: a section button turns into "select none" only when all of ITS removable rows are picked', () => {
+  const wt = plain(screen({ picked: ['wt:a', 'wt:b'] }))
+  assert.ok(wt.includes('작업 폴더 모두 고르지 않기') && wt.includes('지워도 되는 브랜치 모두 고르기') && wt.includes('지워도 되는 임시 폴더 모두 고르기'))
+  const some = plain(screen({ picked: ['wt:a'] }))
+  assert.ok(some.includes('지워도 되는 작업 폴더 모두 고르기') && !some.includes('작업 폴더 모두 고르지 않기'))
+  // branches: both repositories' removable rows, even with every group folded
+  const br = plain(screen({ picked: ['br:r1:done', 'br:r2:x'] }))
+  assert.ok(br.includes('브랜치 모두 고르지 않기') && br.includes('지워도 되는 작업 폴더 모두 고르기'))
+  assert.ok(plain(screen({ picked: ['br:r1:done'] })).includes('지워도 되는 브랜치 모두 고르기'))
+  const tmp = plain(screen({ picked: [1, 2, 3, 4, 5].map((i) => `tmp:-t${i}`) }))
+  assert.ok(tmp.includes('임시 폴더 모두 고르지 않기'))
+})
+
+test('Storage tab: a section button is blocked while scanning or removing, the others of the page as before', () => {
+  for (const busy of ['scan', 'run'] as const) {
+    const html = screen({ busy })
+    for (const group of ['worktree', 'branch', 'tmp']) assert.match(allBtn(html, group), /aria-disabled="true"/, `${busy} ${group}`)
+  }
+})
+
+test('Storage tab: no select-all button for an empty section or a section with nothing removable', () => {
+  const keepOnly = (group: SpaceRow['group']) => ROWS.map((r) => (r.group === group ? { ...r, verdict: 'keep' as const, reasons: ['space.keep.openPr'] } : r))
+  const without = (group: SpaceRow['group']) => ROWS.filter((r) => r.group !== group)
+  for (const [group, key] of [['worktree', 'worktrees'], ['branch', 'branches'], ['tmp', 'tmp']] as const) {
+    // all rows kept: the section is drawn, the button is not (and the other two still are)
+    const kept = screen({ snapshot: { ...SNAP, rows: keepOnly(group) } })
+    assert.ok(kept.includes(`data-k="space:${key}"`), `${group} drawn`)
+    assert.equal(allBtn(kept, group), '', `${group} kept`)
+    assert.equal((kept.match(/data-act="space-all"/g) ?? []).length, 2, `${group} kept others`)
+    // no rows: no section at all
+    const none = screen({ snapshot: { ...SNAP, rows: without(group) } })
+    assert.equal(none.includes(`data-k="space:${key}"`), false, `${group} empty`)
+    assert.equal(allBtn(none, group), '', `${group} empty`)
+    assert.equal((none.match(/data-act="space-all"/g) ?? []).length, 2, `${group} empty others`)
+  }
+})
+
+test('Storage tab: a finished-branches group shows how many of its branches are picked, also when folded', () => {
+  // nothing picked: only the can go / kept counts
+  assert.equal(repoRow(screen(), 'r1').includes('고름'), false)
+  assert.ok(repoRow(screen(), 'r1').includes('지워도 돼요 1 · 남겨요 1'))
+  const one = screen({ picked: ['br:r1:done'] })
+  assert.ok(tag(one, 'space:repoBtn:r1').includes('aria-expanded="false"'))
+  assert.ok(repoRow(one, 'r1').includes('지워도 돼요 1 · 남겨요 1 · 1개 고름'), repoRow(one, 'r1'))
+  assert.equal(repoRow(one, 'r2').includes('고름'), false)
+  const both = screen({ picked: ['br:r1:done', 'br:r2:x', 'wt:a', 'tmp:-t1'] })
+  assert.ok(repoRow(both, 'r1').includes('1개 고름') && repoRow(both, 'r2').includes('1개 고름'))
+  // picks of other sections do not count, and an open group shows the same count
+  assert.equal(repoRow(screen({ picked: ['wt:a', 'tmp:-t1'] }), 'r1').includes('고름'), false)
+  assert.ok(repoRow(screen({ picked: ['br:r1:done'], repoOpen: 'r1' }), 'r1').includes('1개 고름'))
+  // English
+  useLang('en')
+  const en = view(state({ lang: 'en', space: space({ picked: ['br:r1:done'] }) })).text
+  assert.ok(repoRow(en, 'r1').includes('1 can go · 1 kept · 1 selected'), repoRow(en, 'r1'))
+  useLang('ko')
 })
 
 test('Storage tab: finished branches are folded per repository, one open at a time', () => {
@@ -280,7 +358,7 @@ test('English 300px text: no Hangul at all, everything in English', () => {
   useLang('en')
   const en = view(state({ lang: 'en', space: space({ picked: ['wt:a'], ask: { ids: ['wt:a'], plan: null, failed: false } }) })).text
   const body = plain(en.slice(en.indexOf('data-k="space"')))
-  assert.ok(body.includes('Scan') && body.includes('Remove selected') && body.includes('Select everything that can go'))
+  assert.ok(body.includes('Scan') && body.includes('Remove selected') && body.includes('Select all work folders that can go') && body.includes('Select all branches that can go') && body.includes('Select all temp folders that can go'))
   assert.ok(body.includes('Kept: The pull request is still open.'))
   // only worker-made row names (the Korean names of the test) remain
   assert.equal(/[가-힣]/.test(body.replaceAll(/샘플 앱|데모 문서/g, '')), false, body.match(/[가-힣]+/)?.[0])
@@ -323,7 +401,7 @@ test('press: loading brings the last scan and any unacknowledged result; an ackn
   assert.deepEqual([bad.sp().loaded, bad.sp().note], [true, '모두 스캔하지 못했어요. 앞에 스캔한 값을 보여 드려요.'])
 })
 
-test('press: only removable rows can be selected, not while scanning or removing; "select all" toggles work folders only', async () => {
+test('press: only removable rows can be selected, not while scanning or removing; "select all" of work folders touches work folders only', async () => {
   const f = fake()
   await f.panel.load()
   f.panel.pick('wt:c')
@@ -335,14 +413,132 @@ test('press: only removable rows can be selected, not while scanning or removing
   assert.deepEqual(f.sp().picked, ['wt:a', 'tmp:-t1'])
   f.panel.pick('wt:a')
   assert.deepEqual(f.sp().picked, ['tmp:-t1'])
-  f.panel.pickAll()
+  f.panel.pickAll('worktree')
   assert.deepEqual(f.sp().picked, ['tmp:-t1', 'wt:a', 'wt:b'])
-  f.panel.pickAll()
+  f.panel.pickAll('worktree')
   assert.deepEqual(f.sp().picked, ['tmp:-t1'])
   f.panel.onBusy('run')
   f.panel.pick('wt:b')
-  f.panel.pickAll()
+  f.panel.pickAll('worktree')
   assert.deepEqual(f.sp().picked, ['tmp:-t1'])
+})
+
+const WT = ['wt:a', 'wt:b']
+const BR = ['br:r1:done', 'br:r2:x']
+const TMP = [1, 2, 3, 4, 5].map((i) => `tmp:-t${i}`)
+const sorted = (ids: readonly string[]) => [...ids].sort()
+
+test('press: each section button changes only the picks of its own section', async () => {
+  const sections = [['worktree', WT], ['branch', BR], ['tmp', TMP]] as const
+  for (const [group, own] of sections) {
+    const others = sections.filter(([g]) => g !== group).flatMap(([, ids]) => ids)
+    // picks of the other sections stay exactly as they were (here: all of them on)
+    const on = fake()
+    await on.panel.load()
+    for (const id of others) on.panel.pick(id)
+    on.panel.pickAll(group)
+    assert.deepEqual(sorted(on.sp().picked), sorted([...others, ...own]), `${group} adds`)
+    on.panel.pickAll(group)
+    assert.deepEqual(sorted(on.sp().picked), sorted(others), `${group} clears`)
+    // and with the other sections empty nothing else appears
+    const off = fake()
+    await off.panel.load()
+    off.panel.pickAll(group)
+    assert.deepEqual(sorted(off.sp().picked), sorted(own), `${group} alone`)
+    // a single pick of another section does not change what the button does
+    off.panel.pickAll(group)
+    assert.deepEqual(off.sp().picked, [], `${group} alone, cleared`)
+  }
+})
+
+test('press: a section button toggles: all picked clears that section, partly picked selects all of it', async () => {
+  const f = fake()
+  await f.panel.load()
+  f.panel.pick('br:r1:done')
+  f.panel.pickAll('branch') // partly picked: select all
+  assert.deepEqual(sorted(f.sp().picked), sorted(BR))
+  f.panel.pickAll('branch') // all picked: clear
+  assert.deepEqual(f.sp().picked, [])
+  f.panel.pick('tmp:-t2')
+  f.panel.pick('wt:b')
+  f.panel.pickAll('tmp')
+  assert.deepEqual(sorted(f.sp().picked), sorted([...TMP, 'wt:b']))
+  f.panel.pick('tmp:-t4') // one off again: the next press selects it back instead of clearing
+  f.panel.pickAll('tmp')
+  assert.deepEqual(sorted(f.sp().picked), sorted([...TMP, 'wt:b']))
+  f.panel.pickAll('tmp')
+  assert.deepEqual(f.sp().picked, ['wt:b'])
+})
+
+test('press: the branch button also picks rows of folded repository groups; the temp button also picks rows hidden by "show more"', async () => {
+  const f = fake()
+  await f.panel.load()
+  assert.deepEqual([f.sp().repoOpen, f.sp().tmpAll], [null, false])
+  f.panel.pickAll('branch')
+  assert.deepEqual(sorted(f.sp().picked), sorted(BR))
+  f.panel.pickAll('tmp')
+  assert.deepEqual(sorted(f.sp().picked), sorted([...BR, ...TMP]))
+  // pressing does not open or close any group
+  assert.deepEqual([f.sp().repoOpen, f.sp().tmpAll], [null, false])
+})
+
+test('press: rows that cannot go are never picked by a section button; unknown or unselectable sections do nothing', async () => {
+  const f = fake()
+  await f.panel.load()
+  for (const group of ['worktree', 'branch', 'tmp'] as const) f.panel.pickAll(group)
+  const picked = f.sp().picked
+  for (const id of ['wt:c', 'wt:d', 'wt:e', 'br:r1:wip', 'cache:npm', 'cache:simAll', 'cache:gradle']) assert.equal(picked.includes(id), false, id)
+  assert.deepEqual(sorted(picked), sorted([...WT, ...BR, ...TMP]))
+  const g = fake()
+  await g.panel.load()
+  for (const value of ['cache', 'info', '', 'all', 'bogus', 'toString', '__proto__']) g.panel.pickAll(value as never)
+  assert.deepEqual(g.sp().picked, [])
+  // a row that became "keep" in a later scan is not picked, and an earlier pick of it is dropped by the scan result
+  const kept = { ...SNAP, rows: ROWS.map((r) => (r.id === 'br:r2:x' ? { ...r, verdict: 'keep' as const, reasons: ['space.keep.branchNotMerged'] } : r)) }
+  g.panel.onResult(kept)
+  g.panel.pickAll('branch')
+  assert.deepEqual(g.sp().picked, ['br:r1:done'])
+  g.panel.pickAll('branch')
+  assert.deepEqual(g.sp().picked, [])
+})
+
+test('press: a section button does nothing while scanning or removing, and works again afterwards', async () => {
+  const f = fake()
+  await f.panel.load()
+  f.panel.pick('wt:a')
+  for (const busy of ['scan', 'run'] as const) {
+    f.panel.onBusy(busy)
+    for (const group of ['worktree', 'branch', 'tmp'] as const) f.panel.pickAll(group)
+    assert.deepEqual(f.sp().picked, ['wt:a'], busy)
+  }
+  f.panel.onBusy(null)
+  f.panel.pickAll('branch')
+  assert.deepEqual(sorted(f.sp().picked), sorted(['wt:a', ...BR]))
+})
+
+test('press: with no removable row in the section the button changes nothing (even if something of it was picked earlier)', async () => {
+  const noBranch = { ...SNAP, rows: ROWS.filter((r) => r.group !== 'branch') }
+  const f = fake({ get: async () => ({ snapshot: noBranch, busy: null, progress: null, done: null }) })
+  await f.panel.load()
+  f.panel.pick('wt:a')
+  f.panel.pickAll('branch')
+  assert.deepEqual(f.sp().picked, ['wt:a'])
+})
+
+test('press: a section button closes an open preview of the selection, like a single pick (what was previewed is what gets removed)', async () => {
+  const f = fake()
+  await f.panel.load()
+  f.panel.pickAll('worktree')
+  f.panel.review()
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.notEqual(f.sp().ask, null)
+  f.panel.pickAll('branch')
+  assert.equal(f.sp().ask, null)
+  assert.deepEqual(sorted(f.sp().picked), sorted([...WT, ...BR]))
+  // a preview opened from a clear row stays
+  f.panel.review(['cache:npm'])
+  f.panel.pickAll('tmp')
+  assert.notEqual(f.sp().ask, null)
 })
 
 test('press: one scan at a time, following progress, result and end events, dropping vanished rows from the selection', async () => {
@@ -413,10 +609,10 @@ test('press: changing the selection closes the preview (so a deselected row is n
   // late answers are dropped
   await new Promise((resolve) => setTimeout(resolve, 5))
   assert.equal(f.sp().ask, null)
-  f.panel.pickAll()
+  f.panel.pickAll('worktree')
   f.panel.review()
   await new Promise((resolve) => setTimeout(resolve, 5))
-  f.panel.pickAll()
+  f.panel.pickAll('worktree')
   assert.equal(f.sp().ask, null)
   f.panel.review(['cache:npm'])
   f.panel.pick('wt:c')

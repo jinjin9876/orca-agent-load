@@ -352,6 +352,8 @@ button.proc > span:first-child { padding-left: 0; }
 .btn.main { font-weight: 600; background: var(--fg); border-color: var(--fg); color: var(--bg); padding: 0 12px; }
 .btn.main:hover { background: var(--fg); opacity: 0.9; }
 .btn[aria-disabled='true'] { opacity: 0.45; cursor: default; background: none; }
+/* a section's select-all button: its text names the section, so it may wrap in a narrow panel instead of running out of it */
+.btn.sp-all { height: auto; min-height: 28px; padding-block: 4px; white-space: normal; text-align: left; }
 .btn.main[aria-disabled='true'] { background: var(--fg); }
 .sp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .sp-sum { color: var(--fg-2); font-size: 11px; }
