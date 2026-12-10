@@ -140,7 +140,7 @@ export default {
   'space.panel.noRows': 'Rien trouvé.',
   'space.panel.unknownSize': '—',
   'space.panel.picked': 'Sélection : {n} · {size}',
-  'space.panel.repoPicked': 'Sélection : {n}',
+  'space.panel.repoPicked': 'Sélection : {n}',
   'space.panel.run': 'Supprimer la sélection',
   'space.panel.errors': 'Certains endroits n’ont pas pu être lus : {names}',
   'space.why.noRepo': 'Le dépôt distant est introuvable. Il a peut-être été renommé ou supprimé, ou vous n’y avez pas accès.',
