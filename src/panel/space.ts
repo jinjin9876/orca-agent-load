@@ -47,6 +47,9 @@ const nameOf = (row: SpaceRow): string => (row.group === 'cache' || row.group ==
 const reasonOf = (row: SpaceRow): string => T('space.panel.keepWhy', { why: T(row.reasons[0] ?? 'space.keep.unknown', { names: row.detail ?? '' }) })
 /** rows that can go (can be chosen) */
 export const removable = (row: SpaceRow): boolean => (row.group === 'worktree' || row.group === 'branch' || row.group === 'tmp') && row.verdict === 'remove'
+/** The sections that have a select-all button (cache rows can not be chosen). */
+export type PickGroup = 'worktree' | 'branch' | 'tmp'
+const PICK_GROUPS: readonly string[] = ['worktree', 'branch', 'tmp']
 const sum = (rows: readonly SpaceRow[]): number => rows.reduce((total, r) => total + (r.bytes ?? 0), 0)
 
 // ── drawing ──────────────────────────────────────
@@ -85,22 +88,37 @@ function head(title: string, rows: readonly SpaceRow[], total = true): Html {
   return html`<div class="sp-head"><h2>${title}</h2><span class="sp-sum">${parts.join(' · ')}</span></div>`
 }
 
+/**
+ * The select-all button of one section; it only touches that section's rows that can go. If all of them are already chosen it
+ * clears just those. Not drawn when nothing of the section can go. Blocked while scanning or removing.
+ */
+function selectBtn(s: SpaceState, group: PickGroup, rows: readonly SpaceRow[]): Html | false {
+  const all = rows.filter(removable)
+  if (all.length === 0) return false
+  const allOn = all.every((r) => s.picked.includes(r.id))
+  const label = SELECT_LABEL[group][allOn ? 1 : 0]
+  return html`<div><button type="button" class="btn sp-all" data-k="space:all:${group}" data-act="space-all" data-value="${group}" ${s.busy !== null && html`aria-disabled="true"`}>${T(label)}</button></div>`
+}
+const SELECT_LABEL: Record<PickGroup, readonly [string, string]> = {
+  worktree: ['space.panel.selectAll', 'space.panel.selectNone'],
+  branch: ['space.panel.selectAllBranches', 'space.panel.selectNoneBranches'],
+  tmp: ['space.panel.selectAllTmp', 'space.panel.selectNoneTmp']
+}
+
 function worktrees(s: SpaceState, rows: readonly SpaceRow[]): Html | null {
   if (!rows.length) return null
-  const all = rows.filter(removable)
-  const allOn = all.length > 0 && all.every((r) => s.picked.includes(r.id))
-  return html`<section class="sec" data-k="space:worktrees">${head(T('space.panel.worktrees'), rows)}${
-    all.length > 0 && html`<div><button type="button" class="btn" data-k="space:all" data-act="space-all" ${s.busy !== null && html`aria-disabled="true"`}>${allOn ? T('space.panel.selectNone') : T('space.panel.selectAll')}</button></div>`
-  }</section><ul class="sp-rows">${ordered(rows).map((r) => rowOf(s, r))}</ul>`
+  return html`<section class="sec" data-k="space:worktrees">${head(T('space.panel.worktrees'), rows)}${selectBtn(s, 'worktree', rows)}</section><ul class="sp-rows">${ordered(rows).map((r) => rowOf(s, r))}</ul>`
 }
 
 function branches(s: SpaceState, rows: readonly SpaceRow[]): Html | null {
   if (!rows.length) return null
   const repos = [...new Set(rows.map((r) => r.repo ?? ''))].map((id) => ({ id, name: rows.find((r) => (r.repo ?? '') === id)?.repoName ?? '', list: rows.filter((r) => (r.repo ?? '') === id) }))
-  return html`<section class="sec" data-k="space:branches">${head(T('space.panel.branches'), rows, false)}</section><ul class="sp-rows">${repos.map((repo) => {
+  return html`<section class="sec" data-k="space:branches">${head(T('space.panel.branches'), rows, false)}${selectBtn(s, 'branch', rows)}</section><ul class="sp-rows">${repos.map((repo) => {
     const open = s.repoOpen === repo.id
     const go = repo.list.filter(removable).length
-    return html`<li class="sp-group" data-k="space:repo:${repo.id}"><button type="button" aria-expanded="${String(open)}" data-k="space:repoBtn:${repo.id}" data-act="space-repo" data-value="${repo.id}">${svg(open ? ICON.opened : ICON.closed, 14, 'bold')}<span class="name e">${repo.name || repo.id}</span><span class="sub dim small">${T('space.panel.sumGo', { n: go })} · ${T('space.panel.sumKeep', { n: repo.list.length - go })}</span></button>${
+    // the select-all button also picks rows of folded groups, so each group says how many of its rows are chosen
+    const chosen = repo.list.filter((r) => s.picked.includes(r.id)).length
+    return html`<li class="sp-group" data-k="space:repo:${repo.id}"><button type="button" aria-expanded="${String(open)}" data-k="space:repoBtn:${repo.id}" data-act="space-repo" data-value="${repo.id}">${svg(open ? ICON.opened : ICON.closed, 14, 'bold')}<span class="name e">${repo.name || repo.id}</span><span class="sub dim small">${T('space.panel.sumGo', { n: go })} · ${T('space.panel.sumKeep', { n: repo.list.length - go })}${chosen > 0 && ` · ${T('space.panel.repoPicked', { n: chosen })}`}</span></button>${
       open && html`<ul class="inner">${ordered(repo.list).map((r) => rowOf(s, r))}</ul>`
     }</li>`
   })}</ul>`
@@ -111,7 +129,7 @@ function tmps(s: SpaceState, rows: readonly SpaceRow[]): Html | null {
   const list = ordered(rows)
   const hidden = s.tmpAll ? 0 : Math.max(0, list.length - TMP_SHOWN)
   const shown = hidden ? list.slice(0, TMP_SHOWN) : list
-  return html`<section class="sec" data-k="space:tmp">${head(T('space.panel.tmp'), rows)}</section><ul class="sp-rows">${shown.map((r) => rowOf(s, r))}${
+  return html`<section class="sec" data-k="space:tmp">${head(T('space.panel.tmp'), rows)}${selectBtn(s, 'tmp', rows)}</section><ul class="sp-rows">${shown.map((r) => rowOf(s, r))}${
     (hidden > 0 || (s.tmpAll && list.length > TMP_SHOWN)) &&
     html`<li data-k="space:tmpMore"><button type="button" class="sp-row dim" data-k="space:more" data-act="space-more">${svg(hidden ? ICON.opened : ICON.up, 14, 'bold')}${hidden ? T('space.panel.more', { n: hidden }) : T('space.panel.fewer')}</button></li>`
   }</ul>`
@@ -320,10 +338,15 @@ export function createSpacePanel(host: SpaceHost) {
     set({ picked: picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id], ...dropAsk() })
     host.render()
   }
-  function pickAll(): void {
-    const ids = (sp().snapshot?.rows ?? []).filter((r) => removable(r) && r.group === 'worktree').map((r) => r.id)
-    if (!ids.length || sp().busy !== null) return
-    // if everything is already chosen, clear all
+  /**
+   * The select-all button of one section. Only that section's rows that can go are touched (also rows of folded repository
+   * groups or hidden by "show more"); the choice in the other sections stays as it is. If all of them are already chosen,
+   * clears just those.
+   */
+  function pickAll(group: PickGroup): void {
+    if (!PICK_GROUPS.includes(group) || sp().busy !== null) return
+    const ids = (sp().snapshot?.rows ?? []).filter((r) => removable(r) && r.group === group).map((r) => r.id)
+    if (!ids.length) return
     const all = ids.every((id) => sp().picked.includes(id))
     set({ picked: all ? sp().picked.filter((id) => !ids.includes(id)) : [...new Set([...sp().picked, ...ids])], ...dropAsk() })
     host.render()

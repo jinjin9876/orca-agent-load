@@ -13,7 +13,7 @@ import { botFolders, createOrderMenu, noOrder, presetChange } from './plan'
 import { createFollow } from './rows'
 import { DEFAULT_RANGE, isRange, rangeOf } from './series'
 import { createSetupPanel, noSetup, setupCalls } from './setup'
-import { createSpacePanel, noSpace, spaceCalls } from './space'
+import { createSpacePanel, noSpace, spaceCalls, type PickGroup } from './space'
 import { T, useLang } from './tr'
 import { INTERVALS, view, type Days, type Filter, type Interval, type Metric, type SlotSettings, type State, type Tab } from './view'
 
@@ -409,7 +409,7 @@ function spaceAct(name: string, value: string): void {
   if (name === 'space-scan') return void space.scan()
   if (name === 'space-cancel') return space.cancelScan()
   if (name === 'space-pick') return space.pick(value)
-  if (name === 'space-all') return space.pickAll()
+  if (name === 'space-all') return space.pickAll(value as PickGroup)
   if (name === 'space-repo') return space.toggleRepo(value)
   if (name === 'space-more') return space.toggleMore()
   if (name === 'space-review') return space.review(), showAsk2()
