@@ -187,13 +187,21 @@ if [ "$kind" = yield ]; then
   [ -n "$who" ] && { echo "YIELD ${who}waiting for an emulator slot: shut yours down, then get a slot again in 6 minutes with check.sh emulator --wait"; exit 0; }
   echo "KEEP nobody is waiting: carry on"; exit 1
 fi
-# one UDID line per booted simulator
-sims() { xcrun simctl list devices booted 2>/dev/null 9>&- | sed -nE '/\(Booted\)/{s/.*\(([0-9A-Fa-f-]{36})\).*/\1/;s/ //g;p;}'; }
+# One UDID line per booted simulator, in SIMS. simctl can hang (after an Xcode update `xcrun simctl` waits for an admin password for ever),
+# so ticket.py runs it with a limit of 10 seconds and kills its whole process tree on a timeout. A timeout (or a ticket.py that cannot
+# do it) counts as 0 simulators and sets SIM_RC to non-zero, which adds SIM=? to the output; ticket.py writes the line in gate.log.
+# Read it before the lock is taken (check()), so a slow simctl never holds the lock others wait for. fd 9 is closed for it.
+read_sims() {
+  SIMS=$(python3 "$D/ticket.py" simctl-booted 2>/dev/null 9>&- </dev/null); SIM_RC=$?
+  [ "$SIM_RC" -eq 0 ] || SIMS=
+  SIMS=$(printf '%s\n' "$SIMS" | LC_ALL=C sed -nE 's/.*\(([0-9A-Fa-f-]{36})\) \(Booted\).*/\1/p' 2>/dev/null | tr -d ' ')
+}
 count() { printf '%s\n' "$1" | grep -c .; }
 say() { res=$1; out=$2; }   # the result; the caller logs and prints
 half() { echo $(( ($1 + 1) / 2 )); }
 
 check() {
+  read_sims
   me=$all_me; ordered=0; [ "$preset" != current ] && ordered=1
   case "$ordered$kind" in 1emulator|1build|1test)
     lock || { unlock; ordered=0; note "ticket lock unavailable, using the current method"; } ;; esac
@@ -201,7 +209,7 @@ check() {
   [ "$ordered" = 1 ] && [ -n "${TICKET_KEEP:-}" ] && python3 "$D/ticket.py" keep "$(date +%s)" 2>/dev/null
   cores=$(sysctl -n hw.ncpu)
   load=$(sysctl -n vm.loadavg | awk '{print $2}')
-  emus=$(emu_pids; sims); emu=$(count "$emus")
+  emus=$(emu_pids; [ -n "$SIMS" ] && printf '%s\n' "$SIMS"); emu=$(count "$emus")
   builds=$(build_pids); build=$(count "$builds")
   tests=$(test_pids); test=$(count "$tests")
   # Yielding work = PRI 20 or lower (taskpolicy -c utility is 20, -b is 4). nice does not yield, so it is not looked at.
@@ -209,6 +217,7 @@ check() {
   fg=$(ps -Ao pri=,pcpu=,comm= | awk '($1>20 || /headless_shell|chrome-headless|Chrome for Testing/){s+=$2} END{printf "%d", s/100}')
   busy=0; [ "$fg" -ge $(( cores / 3 )) ] && busy=1
   info="BUSY=$busy load=$load fg=$fg cores=$cores emulators=$emu/$MAX_EMU builds=$build/$MAX_BUILD tests=$test/$MAX_TEST project=${proj:-none}"
+  [ "$SIM_RC" -ne 0 ] && info="$info SIM=?"   # simctl did not answer in time: simulators are counted as 0
   [ "$ordered" = 1 ] && info="$info preset=$preset"
   case "$kind" in worker|headless)
     usage=$(python3 "$D/usage_gate.py" "$kind") || { [ $? -eq 3 ] && { say HOLD_USAGE "HOLD $usage ($info)"; return 3; }; }

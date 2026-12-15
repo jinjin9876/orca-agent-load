@@ -9,9 +9,13 @@ Usage: ticket.py conf                                             one line with 
                                                                   reads the names of what is in use on stdin and prints OK or one line with the reason to wait
                                                                   limit 0 = do not look at the count. Call it inside the lock
        ticket.py keep <now>                                       keeps this session's reservations of the TICKET_KEEP kinds alive. Call it inside the lock
+       ticket.py simctl-booted                                    prints the lines of `xcrun simctl list devices booted` that say (Booted). simctl gets 10 seconds
+                                                                  (MAC_LOAD_SIMCTL_TIMEOUT can only lower that); on a timeout the whole process tree is killed,
+                                                                  one line goes to gate.log and the exit code is 4 with nothing printed. A failing simctl or garbage
+                                                                  prints nothing and exits 0. Call it outside the lock
 If the exit code is not 0, check.sh decides by the current method without tickets. Tickets must never stop work.
 """
-import collections, json, os, re, subprocess, sys, time
+import collections, json, os, re, select, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS, LIMITS, QUEUE = (os.path.join(HERE, n) for n in ("settings.json", "limits.env", "queue"))
@@ -24,6 +28,10 @@ EST = 30         # expected time when unknown (minutes)
 STALE = 180      # a waiter touches its ticket every 20 seconds; one untouched for longer counts as stalled and is skipped
 HOLD = 90        # how long a slot is held after OK until the process shows up
 LOCK_WAIT = float(os.environ.get("TICKET_LOCK_WAIT", 60))
+SIM_LIMIT = 10   # seconds simctl may take (an Xcode update can make it wait for an admin password for ever)
+SIM_MAX_OUT = 1 << 20   # a simctl list is a few KB; more than this is not a list
+GATE_LOG = os.path.join(HERE, "gate.log")
+GATE_LOG_MAX = 256 * 1024   # same cap as gate.sh and gate_hook.py
 
 
 # history.log and tickets separate columns by whitespace (awk, Python split(), JS regex space), so every character that
@@ -433,6 +441,125 @@ def lock():
             time.sleep(0.1)
 
 
+def sim_limit():
+    """10 seconds. MAC_LOAD_SIMCTL_TIMEOUT (a whole number from 1 to 10) can only make it shorter; anything else means 10."""
+    v = os.environ.get("MAC_LOAD_SIMCTL_TIMEOUT", "")
+    return int(v) if re.fullmatch(r"[1-9]|10", v) else SIM_LIMIT
+
+
+def descendants(pid):
+    """pids below pid, read before anything is killed (afterwards the children belong to launchd). Empty if ps does not answer."""
+    try:
+        rows = subprocess.run(["/bin/ps", "-Ao", "pid=,ppid="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    kids = collections.defaultdict(list)
+    for a, b in zip(rows[::2], rows[1::2]):
+        if a.isdigit() and b.isdigit():
+            kids[int(b)].append(int(a))
+    out, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), ()):
+            if k not in out and k != pid:
+                out.append(k)
+                todo.append(k)
+    return out
+
+
+def kill_tree(p):
+    """Kills simctl's process group and every descendant, also the ones that left the group. p must not have been reaped yet."""
+    below = descendants(p.pid)
+    for kill, target in [(os.killpg, p.pid)] + [(os.kill, k) for k in below]:
+        try:
+            kill(target, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def read_simctl(limit):
+    """(the (Booted) lines as bytes, status). status: ok, timeout, or fail (could not start, exit code not 0, too much output)."""
+    try:
+        # its own session: the hung child (xcodebuild -runFirstLaunch) is in the same group, so it can be killed with it
+        p = subprocess.Popen(["xcrun", "simctl", "list", "devices", "booted"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=True, close_fds=True)
+    except OSError:
+        return [], "fail"
+    def stop(signum, _frame):
+        sys.exit(128 + signum)   # the finally below kills the tree
+    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    fd, buf, status = p.stdout.fileno(), b"", "ok"
+    try:
+        end = time.monotonic() + limit
+        while status == "ok":
+            left = end - time.monotonic()
+            if left <= 0:
+                status = "timeout"
+            elif select.select([fd], [], [], min(left, 0.2))[0]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > SIM_MAX_OUT:
+                    status = "fail"
+            elif p.poll() is not None:   # it ended but something it started still holds the pipe: take what is there
+                while select.select([fd], [], [], 0)[0]:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if len(buf) > SIM_MAX_OUT:
+                        status = "fail"
+                        break
+                break
+        if status == "ok":
+            try:
+                code = p.wait(timeout=max(end - time.monotonic(), 0.01))
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+            else:
+                status = "ok" if code == 0 else "fail"
+    finally:
+        if p.poll() is None:
+            kill_tree(p)
+            p.wait()
+        p.stdout.close()
+        for s, h in old.items():
+            signal.signal(s, h)
+    if status != "ok":
+        return [], status
+    return [l for l in buf.split(b"\n") if b"(Booted)" in l], "ok"
+
+
+def sim_log(limit):
+    """One line in gate.log, at most one a minute, only while the file is under 256KB. Never raises."""
+    now = int(time.time())
+    try:
+        if os.path.exists(GATE_LOG):
+            if os.path.getsize(GATE_LOG) > GATE_LOG_MAX:
+                return
+            with open(GATE_LOG, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(f.tell() - 300, 0))
+                last = f.read().splitlines()[-1:]
+            m = re.match(rb"(\d+) SIMCTL_TIMEOUT ", last[0]) if last else None
+            if m and 0 <= now - int(m.group(1)) < 60:
+                return
+        with open(GATE_LOG, "a") as f:
+            f.write(f"{now} SIMCTL_TIMEOUT simctl timed out after {limit}s, simulators counted as 0\n")
+    except OSError:
+        pass
+
+
+def simctl_booted():
+    limit = sim_limit()
+    lines, status = read_simctl(limit)
+    if status == "timeout":
+        sim_log(limit)
+        sys.exit(4)
+    sys.stdout.buffer.write(b"".join(l + b"\n" for l in lines))
+    sys.stdout.buffer.flush()
+
+
 def conf():
     try:
         s = parse_settings(read(SETTINGS))
@@ -444,4 +571,4 @@ def conf():
 
 
 if __name__ == "__main__":
-    {"conf": conf, "lock": lock, "put": put, "judge": judge, "keep": keep}[sys.argv[1]](*sys.argv[2:])
+    {"conf": conf, "lock": lock, "put": put, "judge": judge, "keep": keep, "simctl-booted": simctl_booted}[sys.argv[1]](*sys.argv[2:])
