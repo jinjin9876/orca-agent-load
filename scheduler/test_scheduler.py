@@ -2246,7 +2246,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # raises if somebody still holds it
         w.state(sims=[self.U1])
         os.remove(f"{w.f}/hang")
-        w.write("gate.log", "")   # (a minute later simctl is asked again)
+        os.remove(f"{w.d}/queue/.simctl-timeout")   # (a minute later simctl is asked again)
         self.assertIn("emulators=1/", w.run("build")[1])
         self.assertEqual(w.queue(), [])
 
@@ -2276,11 +2276,37 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         self.addCleanup(p.kill)
         self.assertTrue(wait_for(lambda: len(self.pids(w)) >= 3), "the fake simctl did not start")
         p.send_signal(signal.SIGTERM)
-        time.sleep(0.05)
-        p.send_signal(signal.SIGINT)   # a second signal while it cleans up must not stop the cleanup
+        end = time.time() + 0.4
+        while time.time() < end and p.poll() is None:   # more signals while it cleans up must not stop the cleanup
+            try:
+                p.send_signal(signal.SIGINT if int(time.time() * 1000) % 2 else signal.SIGHUP)
+            except OSError:
+                break
+            time.sleep(0.001)
         p.communicate(timeout=10)
         self.assertNotEqual(p.returncode, 0)
         self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_a_signal_the_caller_ignores_stays_ignored(self):
+        w = self.world()
+        w.put("hang", "")
+        e = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, "MAC_LOAD_SIMCTL_TIMEOUT": "2"}
+        p = subprocess.Popen([sys.executable, f"{w.d}/ticket.py", "simctl-booted"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))   # like nohup
+        self.addCleanup(p.kill)
+        self.assertTrue(wait_for(lambda: len(self.pids(w)) >= 3), "the fake simctl did not start")
+        p.send_signal(signal.SIGHUP)
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 4, "SIGHUP was ignored by the caller, so it must go on until the timeout")
+        self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_a_wrong_lock_wait_setting_does_not_stop_simctl_counting(self):
+        w = self.world(sims=[self.U1])
+        for v in ("abc", "", "1e", "nan"):
+            with self.subTest(v):
+                p = self.helper(w, TICKET_LOCK_WAIT=v)
+                out, err = p.communicate(timeout=10)
+                self.assertEqual((p.returncode, self.U1.encode() in out), (0, True), err)
 
     def test_limit_setting_only_lowers(self):
         for raw, want in ((None, 10), ("", 10), ("3", 3), ("10", 10), ("1", 1), ("11", 10), ("0", 10), ("99", 10), ("-1", 10), ("abc", 10), ("2.5", 10), ("03", 10), (" 4", 10)):
@@ -2300,17 +2326,32 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
     def test_log_is_capped_deduplicated_and_never_breaks(self):
         w = self.world()
         w.put("hang", "")
+        down = f"{w.d}/queue/.simctl-timeout"
         for _ in range(2):
             self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
-        self.assertEqual(len(self.gate_log(w)), 1, "a second timeout within a minute adds no line")
-        w.write("gate.log", f"{int(time.time()) - 120} SIMCTL_TIMEOUT old\n")
-        self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20)
+        self.assertEqual(len(self.gate_log(w)), 1, "a second call within a minute adds no line")
+        self.assertEqual(len(set(self.pids(w))), len(self.pids(w)))
+        n = len(self.pids(w))
+        self.assertEqual(n, 3, "the second call must not start simctl again")
+        w.write("queue/.simctl-timeout", f"{int(time.time()) - 120}\n")
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
         self.assertEqual(len(self.gate_log(w)), 2)
+        # the memory does not live in gate.log: a full gate.log, or other lines after ours, change nothing
         w.write("gate.log", "x" * (256 * 1024 + 1))
-        self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20)
-        self.assertEqual(os.path.getsize(f"{w.d}/gate.log"), 256 * 1024 + 1)
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)   # (remembered: not started)
+        w.write("queue/.simctl-timeout", f"{int(time.time()) - 120}\n")
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
+        self.assertEqual(os.path.getsize(f"{w.d}/gate.log"), 256 * 1024 + 1)   # stops writing once too large
+        w.write("gate.log", f"{int(time.time())} SIMCTL_TIMEOUT x\n{int(time.time())} GIVE_UP build 5\n")
+        n = len(self.pids(w))
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
+        self.assertEqual(len(self.pids(w)), n, "lines after ours in gate.log must not end the pause")
         os.unlink(f"{w.d}/gate.log")
-        os.mkdir(f"{w.d}/gate.log")           # cannot be written: quiet, same exit code
+        os.mkdir(f"{w.d}/gate.log")           # gate.log cannot be written: quiet, same exit code
+        os.remove(down)
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
+        os.remove(down)
+        os.mkdir(down)                        # the memory file cannot be written or read either (a folder is in its place): still quiet
         self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
         self.assertTrue(self.gone(w))
 
@@ -2336,7 +2377,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         self.assertIn(" SIM=?", out)
         self.assertEqual(len(self.pids(w)), n, "simctl was started again")
         self.assertEqual(len(self.gate_log(w)), 1)
-        w.write("gate.log", f"{int(time.time()) - 61} SIMCTL_TIMEOUT old\n")   # a minute later it asks again, and now it answers
+        w.write("queue/.simctl-timeout", f"{int(time.time()) - 61}\n")   # a minute later it asks again, and now it answers
         out = w.run("build")[1]
         self.assertIn("emulators=1/", out)
         self.assertNotIn("SIM=", out)

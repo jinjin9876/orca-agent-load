@@ -12,7 +12,7 @@ Usage: ticket.py conf                                             one line with 
        ticket.py simctl-booted                                    prints the lines of `xcrun simctl list devices booted` that say (Booted). simctl gets 10 seconds
                                                                   (MAC_LOAD_SIMCTL_TIMEOUT can only lower that); on a timeout the whole process tree is killed,
                                                                   one line goes to gate.log and the exit code is 4 with nothing printed; for the next 60 seconds
-                                                                  simctl is not started again (exit 4 at once). A failing simctl or garbage
+                                                                  (queue/.simctl-timeout holds the time) simctl is not started again (exit 4 at once). A failing simctl or garbage
                                                                   prints nothing and exits 0. Call it outside the lock
 If the exit code is not 0, check.sh decides by the current method without tickets. Tickets must never stop work.
 """
@@ -28,11 +28,15 @@ OLD = 1800       # a ticket that waited this long goes first in any preset
 EST = 30         # expected time when unknown (minutes)
 STALE = 180      # a waiter touches its ticket every 20 seconds; one untouched for longer counts as stalled and is skipped
 HOLD = 90        # how long a slot is held after OK until the process shows up
-LOCK_WAIT = float(os.environ.get("TICKET_LOCK_WAIT", 60))
+try:
+    LOCK_WAIT = float(os.environ.get("TICKET_LOCK_WAIT", 60))
+except ValueError:   # a wrong value must not stop every command of this file (simctl-booted included)
+    LOCK_WAIT = 60.0
 SIM_LIMIT = 10   # seconds simctl may take (an Xcode update can make it wait for an admin password for ever)
 SIM_MAX_OUT = 1 << 20   # a simctl list is a few KB; more than this is not a list
 GATE_LOG = os.path.join(HERE, "gate.log")
 GATE_LOG_MAX = 256 * 1024   # same cap as gate.sh and gate_hook.py
+SIM_DOWN = os.path.join(QUEUE, ".simctl-timeout")   # when simctl last timed out (epoch seconds): the memory of SIM_BACKOFF
 SIM_BACKOFF = 60   # seconds after a simctl timeout in which simctl is not started again (exit 4 at once)
 
 
@@ -481,15 +485,21 @@ def kill_tree(p):
 
 def read_simctl(limit):
     """(the (Booted) lines as bytes, status). status: ok, timeout, or fail (could not start, exit code not 0, too much output)."""
+    st = {"busy": True, "sig": 0}   # busy: a signal only leaves a note, it never raises (while starting simctl and while cleaning up)
     def stop(signum, _frame):
-        sys.exit(128 + signum)   # the finally below kills the tree
-    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    old = {s: signal.signal(s, stop) for s in signals}
+        st["sig"] = st["sig"] or signum
+        if not st["busy"]:
+            sys.exit(128 + signum)   # the finally below kills the tree
+    # a signal the caller ignores on purpose (nohup, a background job) stays ignored
+    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
     p, buf, status = None, b"", "ok"
     try:
         # its own session: the hung child (xcodebuild -runFirstLaunch) is in the same group, so it can be killed with it
         p = subprocess.Popen(["xcrun", "simctl", "list", "devices", "booted"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              start_new_session=True, close_fds=True)
+        st["busy"] = False
+        if st["sig"]:
+            sys.exit(128 + st["sig"])
         fd = p.stdout.fileno()
         end = time.monotonic() + limit
         while status == "ok":
@@ -523,9 +533,7 @@ def read_simctl(limit):
     except OSError:   # xcrun could not be started, or the pipe broke
         status = "fail"
     finally:
-        # A second signal must not stop the cleanup half way.
-        for sig in signals:
-            signal.signal(sig, signal.SIG_IGN)
+        st["busy"] = True   # a second signal must not stop the cleanup half way
         if p is not None:
             if p.poll() is None:
                 kill_tree(p)
@@ -543,31 +551,29 @@ def read_simctl(limit):
             p.stdout.close()
         for sig, h in old.items():
             signal.signal(sig, h)
+    if st["sig"]:
+        sys.exit(128 + st["sig"])   # stopped while cleaning up: the cleanup is done, now stop
     if status != "ok":
         return [], status
     return [l for l in buf.split(b"\n") if b"(Booted)" in l], "ok"
 
 
 def last_timeout():
-    """When gate.log's last line says SIMCTL_TIMEOUT: its time, else 0. Never raises."""
+    """When simctl last timed out (epoch seconds), 0 if never or unreadable. Never raises."""
     try:
-        with open(GATE_LOG, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(f.tell() - 300, 0))
-            last = f.read().splitlines()[-1:]
-        m = re.match(rb"(\d+) SIMCTL_TIMEOUT ", last[0]) if last else None
-        return int(m.group(1)) if m else 0
-    except (OSError, IndexError, ValueError):
+        with open(SIM_DOWN) as f:
+            return int(f.read(32).strip())
+    except (OSError, ValueError):
         return 0
 
 
-def sim_log(limit):
-    """One line in gate.log, at most one a minute, only while the file is under 256KB. Never raises."""
-    now = int(time.time())
+def sim_log(limit, now, before):
+    """The human line in gate.log: at most one a minute (before = the time of the timeout before this one) and only while the file is under 256KB.
+    Never raises."""
     try:
-        if os.path.exists(GATE_LOG) and os.path.getsize(GATE_LOG) > GATE_LOG_MAX:
+        if 0 <= now - before < SIM_BACKOFF:
             return
-        if 0 <= now - last_timeout() < SIM_BACKOFF:
+        if os.path.exists(GATE_LOG) and os.path.getsize(GATE_LOG) > GATE_LOG_MAX:
             return
         with open(GATE_LOG, "a") as f:
             f.write(f"{now} SIMCTL_TIMEOUT simctl timed out after {limit}s, simulators counted as 0\n")
@@ -575,14 +581,29 @@ def sim_log(limit):
         pass
 
 
+def sim_down(limit):
+    """Remembers the timeout in queue/.simctl-timeout (so the next minute does not start simctl again) and writes the gate.log line. Never raises."""
+    now = int(time.time())
+    before = last_timeout()
+    try:
+        os.makedirs(QUEUE, exist_ok=True)
+        tmp = f"{SIM_DOWN}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(f"{now}\n")
+        os.replace(tmp, SIM_DOWN)
+    except OSError:
+        pass
+    sim_log(limit, now, before)
+
+
 def simctl_booted():
     limit = sim_limit()
-    # simctl timed out a moment ago: do not start another one (and another 10 seconds) for every caller. The log line is the memory.
+    # simctl timed out a moment ago: do not start another one (and another 10 seconds) for every caller.
     if 0 <= int(time.time()) - last_timeout() < SIM_BACKOFF:
         sys.exit(4)
     lines, status = read_simctl(limit)
     if status == "timeout":
-        sim_log(limit)
+        sim_down(limit)
         sys.exit(4)
     sys.stdout.buffer.write(b"".join(l + b"\n" for l in lines))
     sys.stdout.buffer.flush()
