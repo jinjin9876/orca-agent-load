@@ -67,14 +67,26 @@ The cases are in `heavy_cases.json`.
 - With two kinds the waiting time is split (at least 60 seconds each) and `--keep` is added from the second line.
 - The gate lines are always in the order `emulator` → `build` → `test`, whatever the order inside the command. A slot is held while waiting for the next one, so two commands taking them in opposite order would block each other.
 - Not caught: builds inside script files (`scripts/build.sh`, `npm run …`), MCP tools, Codex, commands a person types in a terminal. Call `check.sh` or `quick.py` for these as before.
-- Errors only leave `<time> ERROR <exception type>` in `gate.log`. The command text is not kept.
+- Errors only leave `<time> ERROR <exception type>` in `gate.log`. The command text is not kept. (A simctl timeout leaves `<time> SIMCTL_TIMEOUT ...` there too: see "simctl has a time limit".)
 - To skip one command in a hurry, put `MAC_LOAD_GATE=0` in front of it.
 
 Other environment variables `check.sh` looks at (without them it behaves as before):
 
 - `WAIT_MAX` (1 to 7200): `--wait` waits only this many seconds instead of 120 minutes, checking every 20 seconds even in the current way (the last sleep is only what is left). Other values count as not set.
+- `MAC_LOAD_SIMCTL_TIMEOUT` (1 to 10): makes the simctl limit (see below) shorter. Other values count as not set. It cannot raise the limit.
 - `TICKET_CLAIM=1`: see "Taking over a reservation" below.
 - `TICKET_KEEP=<kind,...>`: at every check, moves `t` of this session's `claimed` reservations of those kinds to now.
+
+## simctl has a time limit
+
+`xcrun simctl` can hang for ever (after an Xcode update it waits for an admin password, and every call piles up another stuck `xcodebuild -runFirstLaunch`). Everything in this tool that asks simctl which simulators are booted (`check.sh`, and `gate.sh --sim`) goes through `ticket.py simctl-booted`:
+
+- simctl gets **10 seconds**. On a timeout the process group and every process below simctl (also one that left the group) is killed with SIGKILL, so nothing is left behind. The same happens if `ticket.py` is stopped by SIGTERM, SIGINT or SIGHUP while it waits.
+- A timeout counts as **0 simulators**; the check goes on. `check.sh` adds `SIM=?` to its `key=value` line (after `project=`), so callers can see that the simulator count is not known. A simctl that exits non-zero, prints garbage or more than 1MB counts as 0 too, without the `SIM=?` field. Only the lines with a UDID followed by `(Booted)` are counted.
+- The simulators are read **before** `check.sh` takes the shared lock, so a slow simctl never holds up another project's check. Each `check.sh` call can still take up to 10 seconds more while simctl hangs (also in the `--wait` loop, which asks again every time).
+- One line goes to `gate.log`: `<time> SIMCTL_TIMEOUT simctl timed out after 10s, simulators counted as 0`. At most one a minute, and not once the file is over 256KB.
+- If `ticket.py` is missing or too old to know `simctl-booted`, simctl is not started at all: 0 simulators and `SIM=?`. Copy `ticket.py` before `check.sh` and `gate.sh` (see the install steps).
+- The Storage tab and the panel read simctl on their own (`src/`); they are not changed by this.
 
 ## Settings: `settings.json`
 

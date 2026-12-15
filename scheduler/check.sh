@@ -23,6 +23,7 @@
 #   When the preset is not current, jobs start in ticket order. If someone is ahead you get WAIT_TURN. Estimated time: EST_MIN=<minutes> check.sh build --wait.
 #   Notices go to stderr as 'NOTE ...' lines. If tickets or the lock cannot be used, it decides with the current method.
 # Known limit: the current method has no slot table and only looks at the counts right now. If two callers both get OK at once they can briefly exceed the limit (the other presets prevent this with the lock and reservations).
+# simctl: limited to 10 seconds by ticket.py simctl-booted; on a timeout simulators count as 0 and SIM=? is added to the output (README.md: "simctl has a time limit").
 # Known limit: a simulator cannot be traced to who started it, so it is left out of the project share and only counts toward the Mac total.
 MAX_EMU=2; MAX_BUILD=3; MAX_TEST=4
 D=$(dirname "$0")

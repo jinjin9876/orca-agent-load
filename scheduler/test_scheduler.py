@@ -2067,8 +2067,7 @@ if [ -f "$F/hang" ]; then
   echo $! >> "$F/fake_pids"
   /usr/bin/python3 -c "import os,time;os.setsid();time.sleep(600)" &
   echo $! >> "$F/fake_pids"
-  /bin/sleep 600
-  exit 0
+  exec /bin/sleep 600
 fi
 [ -f "$F/delay" ] && /bin/sleep "$(cat "$F/delay")"
 if [ -f "$F/raw" ]; then cat "$F/raw"; else cat "$F/sims"; fi
