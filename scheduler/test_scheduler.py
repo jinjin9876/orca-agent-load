@@ -2069,6 +2069,10 @@ if [ -f "$F/hang" ]; then
   echo $! >> "$F/fake_pids"
   exec /bin/sleep 600
 fi
+if [ -f "$F/stray" ]; then   # simctl ends but a child it started keeps the output pipe open
+  /bin/sleep 600 &
+  echo $! >> "$F/fake_pids"
+fi
 [ -f "$F/delay" ] && /bin/sleep "$(cat "$F/delay")"
 if [ -f "$F/raw" ]; then cat "$F/raw"; else cat "$F/sims"; fi
 exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
@@ -2105,10 +2109,12 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
 
     def reap(self, w):
         for p in self.alive(w):
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
+            cmd = subprocess.run(["/bin/ps", "-p", str(p), "-o", "command="], capture_output=True, text=True).stdout
+            if "sleep" in cmd or "xcrun" in cmd:   # only what the fake started (a pid may have been reused)
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def timed(self, w, *args, **kw):
         t = time.time()
@@ -2240,6 +2246,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # raises if somebody still holds it
         w.state(sims=[self.U1])
         os.remove(f"{w.f}/hang")
+        w.write("gate.log", "")   # (a minute later simctl is asked again)
         self.assertIn("emulators=1/", w.run("build")[1])
         self.assertEqual(w.queue(), [])
 
@@ -2254,7 +2261,13 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         self.assertIn("SIMCTL_TIMEOUT", "".join(self.gate_log(w)))
         w = self.world()
         w.put("sims", f"== Devices ==\n-- iOS 26.5 --\n    iPhone 17 ({self.U1}) (Booted) \n")
-        self.assertEqual(w.run("build", "30", "--sim", "iphone 17", script="gate.sh")[0], 1)   # already booted: no new slot
+        w.write("limits.env", "MAX_EMU=1\nMAX_BUILD=3\n")
+        for sim in ("iphone 17", self.U1.lower()):   # already booted (by name or UDID): no new slot, so it is not asked to wait
+            t = time.time()
+            self.assertEqual(w.run("emulator", "30", "--sim", sim, script="gate.sh")[0], 1)
+            self.assertLess(time.time() - t, 8)
+        t = time.time()   # another simulator: the one slot is full, so it waits for 3 seconds and then says "do not start" (exit 0)
+        self.assertEqual(w.run("emulator", "3", "--sim", "iPhone 99", script="gate.sh", WAIT_MAX="3")[0], 0)
 
     def test_signal_takes_the_process_tree_down(self):
         w = self.world()
@@ -2263,6 +2276,8 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         self.addCleanup(p.kill)
         self.assertTrue(wait_for(lambda: len(self.pids(w)) >= 3), "the fake simctl did not start")
         p.send_signal(signal.SIGTERM)
+        time.sleep(0.05)
+        p.send_signal(signal.SIGINT)   # a second signal while it cleans up must not stop the cleanup
         p.communicate(timeout=10)
         self.assertNotEqual(p.returncode, 0)
         self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
@@ -2298,6 +2313,33 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         os.mkdir(f"{w.d}/gate.log")           # cannot be written: quiet, same exit code
         self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
         self.assertTrue(self.gone(w))
+
+    def test_child_holding_the_pipe_after_simctl_ended(self):
+        w = self.world(sims=[self.U1])
+        w.put("stray", "")
+        rc, out, err, took = self.timed(w, "build")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("emulators=1/", out)
+        self.assertNotIn("SIM=", out)
+        self.assertLess(took, 6, "it must not wait for the child that holds the pipe")
+        self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_after_a_timeout_simctl_is_not_started_again_for_a_minute(self):
+        w = self.world()
+        w.put("hang", "")
+        self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
+        n = len(self.pids(w))
+        os.remove(f"{w.f}/hang")
+        w.state(sims=[self.U1])
+        rc, out, err, took = self.timed(w, "build")
+        self.assertEqual((rc, took < 3), (0, True), err)
+        self.assertIn(" SIM=?", out)
+        self.assertEqual(len(self.pids(w)), n, "simctl was started again")
+        self.assertEqual(len(self.gate_log(w)), 1)
+        w.write("gate.log", f"{int(time.time()) - 61} SIMCTL_TIMEOUT old\n")   # a minute later it asks again, and now it answers
+        out = w.run("build")[1]
+        self.assertIn("emulators=1/", out)
+        self.assertNotIn("SIM=", out)
 
     def test_without_the_helper_counts_zero_and_says_so(self):
         for body in (None, "import sys\nsys.exit(2)\n"):
