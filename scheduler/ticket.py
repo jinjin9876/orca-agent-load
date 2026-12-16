@@ -14,10 +14,10 @@ Usage: ticket.py conf                                             one line with 
                                                                   one line goes to gate.log and the exit code is 4 with nothing printed; for the next 60 seconds
                                                                   (queue/.simctl-timeout holds the time) simctl is not started again (exit 4 at once). A failing simctl or garbage
                                                                   prints nothing and exits 0. Call it outside the lock
-                                                                  First `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s): exit 69 (not done) = exit code 5, a check that hangs, dies or says anything but 0 or 69 = 6,
+                                                                  First `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s, 20 s for an unknown exit code): exit 69 (not done) = exit code 5, a check that hangs, dies or says anything but 0 or 69 = 6,
                                                                   simctl is not started, nothing is printed, one alert is posted per episode (see README.md)
        ticket.py watch                                            more than 20 of this user's `xcodebuild -runFirstLaunch` waiting: terminates them, alerts once. At most once a minute
-       ticket.py alert-send <xcode|flood>                         (internal) posts the alert of an episode with `orca slack post`; detached by the two above
+       ticket.py alert-send <xcode|flood> <number>                (internal) posts the alert of an episode with `orca slack post`; detached by the two above
 If the exit code is not 0, check.sh decides by the current method without tickets. Tickets must never stop work.
 """
 import collections, json, os, re, select, shutil, signal, subprocess, sys, time
@@ -616,12 +616,13 @@ def sim_down(limit):
 # queues on authd. So simctl is not started at all until `xcodebuild -checkFirstLaunchStatus` (which does not prompt) says 0.
 XCODE_LIMIT = 10     # seconds the status check may take (it answers at once; a cold start of a busy Mac may take a few seconds)
 XCODE_CACHE = 60     # seconds an answer is kept (queue/.xcode-status)
-XCODE_CACHE_UNKNOWN = 20   # ... but a check that hung, died or gave an unknown code is asked again sooner
+XCODE_CACHE_UNKNOWN = 20   # ... but an unknown exit code is asked again sooner (one that hung or died is kept the full 60 s: each hang costs a caller 20 s)
 XCODE_NOT_DONE = 69  # the exit code of `xcodebuild -checkFirstLaunchStatus` while the first-launch tasks are not done (EX_UNAVAILABLE)
 FLOOD_MAX = 20       # more of this user's `xcodebuild -runFirstLaunch` than this are waiting: kill them and alert
 FLOOD_EVERY = 60     # seconds between two looks of the watchdog (queue/.flood-watch)
 FLOOD_EPISODE = 3600 # an alert of the watchdog is not repeated for this long
-ALERT_RETRY = 300    # seconds before a post that failed is tried again
+ALERT_RETRY = 300    # seconds before a post that failed (refused at once, so it cannot have been made) is tried again
+ALERT_UNSURE = 3600  # ... and before one that timed out (it may have been made) is tried again
 LOG_EVERY = 3600     # seconds between two gate.log lines of one lasting episode (gate.log stops growing at 256KB, so it must not fill up)
 ALERT_CONF = os.path.join(HERE, "alert.json")   # {"place": "<Slack channel ref>", "mention": "<@USERID>"}: not in the repository, written at install time
 
@@ -789,36 +790,45 @@ def sweep_first_launch(since):
 
 
 # ---- alerts: one post per episode -------------------------------------------------------------------------------------------------------
-# queue/.alert-<kind> holds "<state> <time of the last try> <time the episode started> <detail>"; state is pending (made, not tried yet), posted or failed;
+# queue/.alert-<kind> holds "<state> <time of the last try> <time the episode started> <detail>"; state is pending (made, not tried yet), posted, failed
+# (refused at once) or unsure (the post timed out: it may have been made);
 # detail is the number the text names (the exit code of the status check, or how many processes were terminated).
 # Only the one that creates the file (O_EXCL) starts an episode, and only a sender holding queue/.alert-<kind>.lock writes the state after that,
 # so two checks that see the same trouble at once leave one post. The post is made by a separate process (`ticket.py alert-send`), detached: the
 # caller never waits for Slack, and what it started cannot hold the caller's pipes.
 def read_alert(kind):
     """(state, time of last try, start, detail) or None if there is no episode. A file that cannot be read counts as a failed try long ago
-    (its detail, 0, is not used: the sender takes the detail from its arguments)."""
+    (its detail, 0, is not used: the sender takes the detail from its arguments). A file that is there but cannot be opened counts as posted."""
     try:
         with open(qpath(f".alert-{kind}")) as f:
             text = f.read(256)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
-        return ("failed", 0, int(time.time()), "0")
+    except (OSError, ValueError):   # it is there but cannot be read (a folder, no rights): we could not write it either, so a post could repeat on every call
+        return ("posted", int(time.time()), int(time.time()), "0")
     p = text.split()
-    if len(p) == 4 and p[0] in ("pending", "posted", "failed") and p[1].isdigit() and p[2].isdigit() and p[3].isdigit():
+    if len(p) == 4 and p[0] in ("pending", "posted", "failed", "unsure") and p[1].isdigit() and p[2].isdigit() and p[3].isdigit():
         return (p[0], int(p[1]), int(p[2]), p[3])
     return ("failed", 0, int(time.time()), "0")   # (unreadable: a failed try long ago, in an episode that has just begun)
 
 
 def alert_clear(kind, min_age=0):
-    """The trouble is over: the next one is a new episode. An episode younger than min_age seconds stays."""
+    """The trouble is over: the next one is a new episode. An episode younger than min_age seconds stays. Done while no sender is working (it would
+    write its answer into the next episode): if one is, it is left for the next call."""
     st = read_alert(kind)
-    if st is not None and int(time.time()) - st[2] >= min_age:
-        for name in (f".alert-{kind}", f".alert-{kind}-logged"):
-            try:
-                os.unlink(qpath(name))
-            except OSError:
-                pass
+    if st is None or int(time.time()) - st[2] < min_age:
+        return
+    import fcntl
+    try:
+        with open(qpath(f".alert-{kind}.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in (f".alert-{kind}-logged", f".alert-{kind}"):   # the stamp first: a new episode between the two keeps its own
+                try:
+                    os.unlink(qpath(name))
+                except OSError:
+                    pass
+    except (OSError, BlockingIOError):
+        pass
 
 
 def start_sender(kind, detail):
@@ -865,7 +875,7 @@ def alert_raise(kind, detail, log_line):
     if not 0 <= now - logged < LOG_EVERY:
         write_atomic(qpath(f".alert-{kind}-logged"), f"{now}\n")
         gate_log(log_line)
-    if state != "posted" and not 0 <= now - tried < ALERT_RETRY:
+    if state != "posted" and not 0 <= now - tried < (ALERT_UNSURE if state == "unsure" else ALERT_RETRY):
         start_sender(kind, detail)
 
 
@@ -904,7 +914,7 @@ def alert_send(kind, detail="0"):
         return   # another sender is working
     st = read_alert(kind)
     now = int(time.time())
-    if st is None or st[0] == "posted" or (st[0] == "failed" and 0 <= now - st[1] < ALERT_RETRY):
+    if st is None or st[0] == "posted" or (st[0] in ("failed", "unsure") and 0 <= now - st[1] < (ALERT_UNSURE if st[0] == "unsure" else ALERT_RETRY)):
         return
     start, first_try = st[2], st[0] == "pending"
     detail = detail if detail.isdigit() and int(detail) > 0 else st[3]
@@ -924,9 +934,13 @@ def alert_send(kind, detail="0"):
     orca = orca_command()
     if orca is None:
         return done("failed", f"ALERT_NOT_SENT {kind}: no orca command found, nothing posted")
+    # the try is written first: if it cannot be written the answer could not be either, and the post would repeat on every call
+    if not write_atomic(qpath(f".alert-{kind}"), f"pending {int(time.time())} {start} {detail}\n"):
+        return
     text = qpath(f".alert-{kind}.txt")
     if not write_atomic(text, alert_text(kind, detail, mention) + "\n"):
         return done("failed", f"ALERT_NOT_SENT {kind}: could not write the text")
+    began = time.time()
     rc, how = run_limited([orca, "slack", "post", place, "--text-file", text], 30)
     try:
         os.unlink(text)
@@ -934,19 +948,21 @@ def alert_send(kind, detail="0"):
         pass
     if how == "ok" and rc == 0:
         return done("posted", f"ALERT_POSTED {kind}")
-    return done("failed", f"ALERT_NOT_SENT {kind}: orca slack post {'timed out' if how == 'timeout' else f'exited {rc}' if how == 'ok' else 'could not start'}, tries again in {ALERT_RETRY // 60} minutes")
+    if how == "timeout" or (how == "ok" and time.time() - began >= 10):   # slow: it may have been posted anyway, so not again for an hour
+        return done("unsure", f"ALERT_NOT_SENT {kind}: orca slack post {'timed out' if how == 'timeout' else f'exited {rc} after a long time'}, it may have been posted, tries again in {ALERT_UNSURE // 3600} hour")
+    return done("failed", f"ALERT_NOT_SENT {kind}: orca slack post {f'exited {rc}' if how == 'ok' else 'could not start'}, tries again in {ALERT_RETRY // 60} minutes")
 
 
 # ---- the Xcode first-launch gate ---------------------------------------------------------------------------------------------------------
 def xcode_status(now):
     """Exit code of `xcodebuild -checkFirstLaunchStatus`: 0 done, XCODE_NOT_DONE (69) not done, any other number above 0 something else, -1 it timed
     out, died or could not be started, None there is no xcodebuild program at all (simctl will not work either, and says so at once).
-    Kept for XCODE_CACHE seconds (XCODE_CACHE_UNKNOWN if it is not 0 or 69) in queue/.xcode-status. After the check, a stuck
-    `xcodebuild -runFirstLaunch` it may have started is looked for, as after simctl."""
+    Kept for XCODE_CACHE seconds (XCODE_CACHE_UNKNOWN for any other exit code) in queue/.xcode-status. If the check did not
+    answer (it hung and was killed), a stuck `xcodebuild -runFirstLaunch` it may have left is looked for, as after simctl."""
     try:
         when, rc = read_small(qpath(".xcode-status")).split()
         when, rc = int(when), int(rc)
-        if 0 <= now - when < (XCODE_CACHE if rc in (0, XCODE_NOT_DONE) else XCODE_CACHE_UNKNOWN):
+        if 0 <= now - when < (XCODE_CACHE if rc in (0, XCODE_NOT_DONE, -1) else XCODE_CACHE_UNKNOWN):
             return rc
     except ValueError:
         pass
@@ -954,10 +970,11 @@ def xcode_status(now):
     rc, how = run_limited(["xcodebuild", "-checkFirstLaunchStatus"], XCODE_LIMIT)
     if how == "missing":
         return None
-    try:
-        sweep_first_launch(began)
-    except Exception:
-        pass
+    if how != "ok":   # (a check that answered leaves nothing behind; sweeping then could kill a `xcodebuild -runFirstLaunch` you just started by hand)
+        try:
+            sweep_first_launch(began)
+        except Exception:
+            pass
     rc = rc if how == "ok" and rc is not None and rc >= 0 else -1
     write_atomic(qpath(".xcode-status"), f"{int(time.time())} {rc}\n")
     return rc

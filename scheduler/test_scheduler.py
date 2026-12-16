@@ -23,11 +23,19 @@ for _name in ("xcodebuild", "xcrun", "orca", "simctl"):
 os.environ["PATH"] = f"{POISON}:" + os.environ.get("PATH", "/usr/bin:/bin")
 
 
+def _no_real_ps(timeout=10):
+    with open(f"{POISON}/hit", "a") as f:
+        f.write("ticket.ps_text() was called in the test process without a fake (it would read this Mac's real process list)\n")
+    return None
+
+
 def tearDownModule():
     hit = os.path.exists(f"{POISON}/hit") and open(f"{POISON}/hit").read()
     shutil.rmtree(POISON, True)
     assert not hit, f"a real xcodebuild, xcrun, simctl or orca would have run: {hit}"
 
+
+ticket.ps_text = _no_real_ps   # tests that look at processes put their own (mock.patch.object) or run ticket.py in a subprocess with a fake ps first on PATH
 
 T0 = 1796190000
 GOOD = {"version": 1, "emulator": 2, "build": 3, "quick": 1, "auto": True, "preset": "current", "priority": [], "focus": None,
@@ -74,7 +82,13 @@ class World:
     def drain(self, seconds=10):
         """Waits until nothing of this fake Mac is running any more (a watchdog or an alert sender that check.sh started in the background):
         after its folder is gone it would find the real tools and the real process list."""
-        wait_for(lambda: subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True).returncode != 0, seconds)
+        if not wait_for(lambda: subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True).returncode != 0, seconds):
+            for pid in subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True, text=True).stdout.split():   # (only what has this fake Mac's own folder in its command)
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+            raise AssertionError("a background helper of the fake Mac was still running after 10 seconds")
 
     def at(self, path):
         """/Users/u/… in the test text means the same place under this fake Mac's home (a temporary folder). Names also follow the
@@ -2657,8 +2671,8 @@ class FirstLaunchGate(unittest.TestCase):
                             f.write(f"{1000000 - age} {code}\n")
                         self.assertEqual(ticket.xcode_status(1000000), 69 if asked else code, (code, age))
                         self.assertEqual(len(calls), asked, f"{code}, {age} seconds old")
-                for code in (-1, 64):   # anything else for 20 seconds
-                    for age, asked in ((19, 0), (20, 1)):
+                for code, keep in ((-1, 60), (64, 20), (1, 20)):   # a check that hung or died for a minute (each hang costs a caller 20 s), another code for 20 seconds
+                    for age, asked in ((keep - 1, 0), (keep, 1)):
                         del calls[:]
                         with open(f"{tmp}/.xcode-status", "w") as f:
                             f.write(f"{1000000 - age} {code}\n")
@@ -2672,7 +2686,7 @@ class FirstLaunchGate(unittest.TestCase):
                 with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "missing")):
                     self.assertEqual((ticket.xcode_status(5), ticket.xcode_gate()), (None, 0))
                 self.assertEqual(os.listdir(tmp), [])   # nothing remembered, nothing alerted
-                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "fail")):   # for example too many processes
+                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "fail")), mock.patch.object(ticket, "sweep_first_launch", lambda since: 0):   # for example too many processes
                     self.assertEqual((ticket.xcode_status(5), ticket.xcode_gate()), (-1, 6))
 
     def test_another_exit_code_blocks_simctl_without_an_alert(self):
@@ -2691,14 +2705,92 @@ class FirstLaunchGate(unittest.TestCase):
                 self.assertRegex(log[0], rf"^\d+ XCODE_STATUS_UNKNOWN xcodebuild -checkFirstLaunchStatus exited {code}, not the 69 of an unfinished first launch, simctl not started")
                 self.assertEqual(self.call(w)[0], 6)
 
-    def test_a_status_check_that_leaves_a_stuck_child_behind(self):
+    def test_a_status_check_that_hangs_and_leaves_a_stuck_child_behind(self):
         w = self.world()
         w.put("real_ps", "")
         w.put("xcode_leave", "")
-        w.put("xcode_rc", "69")
-        self.assertEqual(self.call(w)[0], 5)
-        self.assertGreaterEqual(len(self.pids(w)), 1, "the fake child never started")
+        w.put("xcode_hang", "")
+        self.assertEqual(self.call(w)[0], 6)
+        self.assertGreaterEqual(len(self.pids(w)), 2, "the fake child never started")
         self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_a_status_check_that_answers_does_not_sweep(self):
+        """a `xcodebuild -runFirstLaunch` you start by hand (without sudo) while the status is asked must survive"""
+        w = self.world()
+        w.put("real_ps", "")
+        w.put("xcode_rc", "69")
+        p = subprocess.Popen(["/bin/bash", "-c", 'exec -a "$F/bin/xcodebuild" /usr/bin/perl -e "sleep 600" -- -runFirstLaunch'], env={"F": w.f, "PATH": "/usr/bin:/bin"},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        time.sleep(0.3)
+        self.assertEqual(self.call(w)[0], 5)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll(), "a check that answered killed a runFirstLaunch that was just started")
+
+    def test_a_slow_failed_post_is_not_tried_again_for_an_hour(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        w.put("orca_rc", "1")
+        w.put("orca_sleep", "11")   # it may have been posted anyway
+        self.call(w)
+        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "unsure", 30), self.state(w))
+        n = len(self.lines(w, "orca_calls"))
+        start = self.state(w)[2]
+        w.write("queue/.alert-xcode", f"unsure {int(time.time()) - 3000} {start} 69\n")   # 50 minutes later: still not
+        self.forget(w)
+        self.call(w)
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), n)
+        w.write("queue/.alert-xcode", f"unsure {int(time.time()) - 3601} {start} 69\n")   # an hour later: again
+        w.put("orca_sleep", "0")
+        w.put("orca_rc", "0")
+        self.forget(w)
+        self.call(w)
+        self.assertTrue(self.posts(w, n + 1))
+
+    def test_a_state_file_that_cannot_be_read_never_posts(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        os.makedirs(f"{w.d}/queue/.alert-xcode")   # a folder where the file should be: it can be neither read nor replaced
+        for _ in range(3):
+            self.forget(w)
+            self.assertEqual(self.call(w)[0], 5)
+        self.quiet(w)
+        self.assertEqual(self.lines(w, "orca_calls"), [])
+
+    def test_a_sender_that_ends_after_the_episode_was_cleared_does_not_bring_it_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(f"{tmp}/alert.json", "w") as f:
+                json.dump(self.CONF, f)
+            def post(argv, limit):
+                os.unlink(f"{tmp}/queue/.alert-xcode")   # Xcode got fine while we were posting
+                return 0, "ok"
+            os.makedirs(f"{tmp}/queue")
+            with open(f"{tmp}/queue/.alert-xcode", "w") as f:
+                f.write("pending 100 100 69\n")
+            with mock.patch.multiple(ticket, QUEUE=f"{tmp}/queue", ALERT_CONF=f"{tmp}/alert.json", GATE_LOG=f"{tmp}/gate.log"), \
+                    mock.patch.object(ticket, "run_limited", post), mock.patch.object(ticket, "orca_command", lambda: "/x/orca"):
+                ticket.alert_send("xcode", "69")
+            self.assertFalse(os.path.exists(f"{tmp}/queue/.alert-xcode"), "the cleared episode came back")
+
+    def test_an_episode_is_not_cleared_while_a_sender_works(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(f"{tmp}/queue")
+            with open(f"{tmp}/queue/.alert-xcode", "w") as f:
+                f.write("posted 100 100 69\n")
+            with open(f"{tmp}/queue/.alert-xcode-logged", "w") as f:
+                f.write("100\n")
+            with mock.patch.object(ticket, "QUEUE", f"{tmp}/queue"):
+                with open(f"{tmp}/queue/.alert-xcode.lock", "a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    ticket.alert_clear("xcode")
+                    self.assertTrue(os.path.exists(f"{tmp}/queue/.alert-xcode"), "cleared under a working sender")
+                ticket.alert_clear("xcode", 10**12)   # too young
+                self.assertTrue(os.path.exists(f"{tmp}/queue/.alert-xcode"))
+                ticket.alert_clear("xcode")
+                self.assertEqual([n for n in os.listdir(f"{tmp}/queue") if n.startswith(".alert-xcode") and not n.endswith(".lock")], [])
 
     def test_one_alert_per_episode_and_it_says_what_to_do(self):
         w = self.alerting(self.world(sims=[self.U1]))
