@@ -14,7 +14,7 @@ Usage: ticket.py conf                                             one line with 
                                                                   one line goes to gate.log and the exit code is 4 with nothing printed; for the next 60 seconds
                                                                   (queue/.simctl-timeout holds the time) simctl is not started again (exit 4 at once). A failing simctl or garbage
                                                                   prints nothing and exits 0. Call it outside the lock
-                                                                  First `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s): not done = exit code 5, a check that hangs or dies = 6,
+                                                                  First `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s): exit 69 (not done) = exit code 5, a check that hangs, dies or says anything but 0 or 69 = 6,
                                                                   simctl is not started, nothing is printed, one alert is posted per episode (see README.md)
        ticket.py watch                                            more than 20 of this user's `xcodebuild -runFirstLaunch` waiting: terminates them, alerts once. At most once a minute
        ticket.py alert-send <xcode|flood>                         (internal) posts the alert of an episode with `orca slack post`; detached by the two above
@@ -614,13 +614,15 @@ def sim_down(limit):
 # ---- Xcode first launch, stuck `xcodebuild -runFirstLaunch` processes and the Slack alert ------------------------------------------------
 # After an Xcode update every `xcrun simctl` starts an `xcodebuild -runFirstLaunch` that waits for an admin password for ever, and each one
 # queues on authd. So simctl is not started at all until `xcodebuild -checkFirstLaunchStatus` (which does not prompt) says 0.
-XCODE_LIMIT = 5      # seconds the status check may take
+XCODE_LIMIT = 10     # seconds the status check may take (it answers at once; a cold start of a busy Mac may take a few seconds)
 XCODE_CACHE = 60     # seconds an answer is kept (queue/.xcode-status)
+XCODE_CACHE_UNKNOWN = 20   # ... but a check that hung, died or gave an unknown code is asked again sooner
+XCODE_NOT_DONE = 69  # the exit code of `xcodebuild -checkFirstLaunchStatus` while the first-launch tasks are not done (EX_UNAVAILABLE)
 FLOOD_MAX = 20       # more of this user's `xcodebuild -runFirstLaunch` than this are waiting: kill them and alert
 FLOOD_EVERY = 60     # seconds between two looks of the watchdog (queue/.flood-watch)
 FLOOD_EPISODE = 3600 # an alert of the watchdog is not repeated for this long
 ALERT_RETRY = 300    # seconds before a post that failed is tried again
-LOG_EVERY = 600      # seconds between two gate.log lines of one lasting episode
+LOG_EVERY = 3600     # seconds between two gate.log lines of one lasting episode (gate.log stops growing at 256KB, so it must not fill up)
 ALERT_CONF = os.path.join(HERE, "alert.json")   # {"place": "<Slack channel ref>", "mention": "<@USERID>"}: not in the repository, written at install time
 
 
@@ -669,7 +671,8 @@ def _raise_signal(signum, _frame):
 
 
 def run_limited(argv, limit):
-    """Runs a command with a time limit and returns (exit code, "ok"), (None, "timeout") or (None, "fail": could not start).
+    """Runs a command with a time limit and returns (exit code, "ok"), (None, "timeout"), (None, "missing": there is no such program) or
+    (None, "fail": could not start for another reason, for example too many processes).
     Everything it started is killed when it times out, ends oddly or this process is stopped by a signal. Output is dropped."""
     old = {s: signal.signal(s, _raise_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
     p = None
@@ -679,6 +682,8 @@ def run_limited(argv, limit):
             return p.wait(timeout=limit), "ok"
         except subprocess.TimeoutExpired:
             return None, "timeout"
+    except FileNotFoundError:
+        return None, "missing"
     except OSError:
         return None, "fail"
     finally:
@@ -736,7 +741,7 @@ def ps_text(timeout=10):
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
-def terminate_first_launch(rows, wait=3.0):
+def terminate_first_launch(rows, wait=3.0, ps_timeout=10):
     """SIGTERM to each, a short wait, then SIGKILL to the ones that are still the same process (same command, not younger than before:
     a pid may have been reused). Returns how many were signalled."""
     for pid, _age, _cmd in rows:
@@ -750,7 +755,7 @@ def terminate_first_launch(rows, wait=3.0):
         time.sleep(0.1)
         left = [r for r in left if _exists(r[0])]
     if left:   # (one ps for all of them: with a thousand waiting, a ps for each would take minutes)
-        text = ps_text()
+        text = ps_text(ps_timeout)
         now_rows = {pid: (age, cmd) for pid, age, cmd in first_launch_rows(text, os.getuid())} if text is not None else {}
         for pid, age, cmd in left:
             if pid in now_rows and now_rows[pid][1] == cmd and now_rows[pid][0] >= age:
@@ -780,7 +785,7 @@ def sweep_first_launch(since):
     if text is None:
         return 0
     limit = int(time.time() - since) + 2
-    return terminate_first_launch([r for r in first_launch_rows(text, os.getuid()) if r[1] <= limit], 1.0)
+    return terminate_first_launch([r for r in first_launch_rows(text, os.getuid()) if r[1] <= limit], 1.0, 2)
 
 
 # ---- alerts: one post per episode -------------------------------------------------------------------------------------------------------
@@ -790,18 +795,19 @@ def sweep_first_launch(since):
 # so two checks that see the same trouble at once leave one post. The post is made by a separate process (`ticket.py alert-send`), detached: the
 # caller never waits for Slack, and what it started cannot hold the caller's pipes.
 def read_alert(kind):
-    """(state, time of last try, start, detail) or None if there is no episode. A file that cannot be read counts as a failed try long ago."""
+    """(state, time of last try, start, detail) or None if there is no episode. A file that cannot be read counts as a failed try long ago
+    (its detail, 0, is not used: the sender takes the detail from its arguments)."""
     try:
         with open(qpath(f".alert-{kind}")) as f:
             text = f.read(256)
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return ("failed", 0, 0, "0")
+        return ("failed", 0, int(time.time()), "0")
     p = text.split()
     if len(p) == 4 and p[0] in ("pending", "posted", "failed") and p[1].isdigit() and p[2].isdigit() and p[3].isdigit():
         return (p[0], int(p[1]), int(p[2]), p[3])
-    return ("failed", 0, 0, "0")
+    return ("failed", 0, int(time.time()), "0")   # (unreadable: a failed try long ago, in an episode that has just begun)
 
 
 def alert_clear(kind, min_age=0):
@@ -815,10 +821,10 @@ def alert_clear(kind, min_age=0):
                 pass
 
 
-def start_sender(kind):
+def start_sender(kind, detail):
     """Detached: its own session, no inherited pipes (the caller reads our output through a pipe and must not wait for it). Never raises."""
     try:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "alert-send", kind], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "alert-send", kind, str(detail)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     except OSError:
         pass
@@ -830,18 +836,26 @@ def alert_raise(kind, detail, log_line):
     now = int(time.time())
     st = read_alert(kind)
     if st is None:
+        # the file is written complete and then linked into place: link() fails if one exists (exactly one starts the episode), and nobody ever
+        # sees an empty file
+        tmp = qpath(f".alert-{kind}.{os.getpid()}.new")
         try:
             os.makedirs(QUEUE, exist_ok=True)
-            fd = os.open(qpath(f".alert-{kind}"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with open(tmp, "w") as f:
+                f.write(f"pending {now} {now} {detail}\n")
+            os.link(tmp, qpath(f".alert-{kind}"))
         except FileExistsError:
             return   # somebody else just started this episode
         except OSError:
-            return   # queue/ cannot be written: no memory of the episode, so no post either (the gate.log line still tells)
-        with os.fdopen(fd, "w") as f:
-            f.write(f"pending {now} {now} {detail}\n")
+            return   # queue/ cannot be written: no memory of the episode, so neither a post nor a gate.log line (it would come on every call)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         write_atomic(qpath(f".alert-{kind}-logged"), f"{now}\n")
         gate_log(log_line)
-        start_sender(kind)
+        start_sender(kind, detail)
         return
     state, tried = st[0], st[1]
     try:   # no stamp yet: the check that began this episode is just writing it (it logs), so the others stay quiet
@@ -852,7 +866,7 @@ def alert_raise(kind, detail, log_line):
         write_atomic(qpath(f".alert-{kind}-logged"), f"{now}\n")
         gate_log(log_line)
     if state != "posted" and not 0 <= now - tried < ALERT_RETRY:
-        start_sender(kind)
+        start_sender(kind, detail)
 
 
 def orca_command():
@@ -877,7 +891,7 @@ def alert_text(kind, detail, mention):
             "that is the step Xcode is waiting for.")
 
 
-def alert_send(kind):
+def alert_send(kind, detail="0"):
     """Posts the alert with the Orca CLI (`orca slack post`), which only works from a bot's chat or automation run: from anywhere else it
     refuses at once and the state becomes failed, to be tried again later (from a call that does run in a bot) after ALERT_RETRY seconds.
     alert.json (not in the repository) names the channel and the mention; without it nothing is posted."""
@@ -892,10 +906,12 @@ def alert_send(kind):
     now = int(time.time())
     if st is None or st[0] == "posted" or (st[0] == "failed" and 0 <= now - st[1] < ALERT_RETRY):
         return
-    start, detail = st[2], st[3]
+    start, first_try = st[2], st[0] == "pending"
+    detail = detail if detail.isdigit() and int(detail) > 0 else st[3]
     def done(state, why):
-        write_atomic(qpath(f".alert-{kind}"), f"{state} {int(time.time())} {start} {detail}\n")
-        if why:
+        if read_alert(kind) is not None:   # (the episode may have ended meanwhile: do not bring it back)
+            write_atomic(qpath(f".alert-{kind}"), f"{state} {int(time.time())} {start} {detail}\n")
+        if why and (state == "posted" or first_try):   # the same failure every 5 minutes must not fill gate.log
             gate_log(why)
     try:
         with open(ALERT_CONF) as f:
@@ -923,38 +939,48 @@ def alert_send(kind):
 
 # ---- the Xcode first-launch gate ---------------------------------------------------------------------------------------------------------
 def xcode_status(now):
-    """Exit code of `xcodebuild -checkFirstLaunchStatus`: 0 done, above 0 not done, -1 it timed out or was killed, None it cannot be started
-    (no xcodebuild at all: simctl will not work either, and says so at once). Kept for XCODE_CACHE seconds in queue/.xcode-status."""
+    """Exit code of `xcodebuild -checkFirstLaunchStatus`: 0 done, XCODE_NOT_DONE (69) not done, any other number above 0 something else, -1 it timed
+    out, died or could not be started, None there is no xcodebuild program at all (simctl will not work either, and says so at once).
+    Kept for XCODE_CACHE seconds (XCODE_CACHE_UNKNOWN if it is not 0 or 69) in queue/.xcode-status. After the check, a stuck
+    `xcodebuild -runFirstLaunch` it may have started is looked for, as after simctl."""
     try:
         when, rc = read_small(qpath(".xcode-status")).split()
         when, rc = int(when), int(rc)
-        if 0 <= now - when < XCODE_CACHE:
+        if 0 <= now - when < (XCODE_CACHE if rc in (0, XCODE_NOT_DONE) else XCODE_CACHE_UNKNOWN):
             return rc
     except ValueError:
         pass
+    began = time.time()
     rc, how = run_limited(["xcodebuild", "-checkFirstLaunchStatus"], XCODE_LIMIT)
-    if how == "fail":
+    if how == "missing":
         return None
+    try:
+        sweep_first_launch(began)
+    except Exception:
+        pass
     rc = rc if how == "ok" and rc is not None and rc >= 0 else -1
     write_atomic(qpath(".xcode-status"), f"{int(time.time())} {rc}\n")
     return rc
 
 
 def xcode_gate():
-    """0: go on and ask simctl. 5: first launch is not done (simctl is not started). 6: the status check hung or died (not started either)."""
+    """0: go on and ask simctl. 5: first launch is not done (simctl is not started). 6: the status check hung, died or said something else
+    (not started either)."""
     now = int(time.time())
     rc = xcode_status(now)
     if rc is None:
         return 0
     if rc == 0:
         alert_clear("xcode")
+        alert_clear("flood", FLOOD_EPISODE)   # the watchdog's alert is also over once Xcode is fine (but not sooner than an hour after it)
         return 0
-    if rc > 0:
+    if rc == XCODE_NOT_DONE:
         alert_raise("xcode", rc, f"XCODE_FIRST_LAUNCH_NOT_DONE xcodebuild -checkFirstLaunchStatus exit {rc}, simctl not started, simulators counted as 0")
         return 5
     if not 0 <= now - last_status_log() < LOG_EVERY:
         write_atomic(qpath(".xcode-status-logged"), f"{now}\n")
-        gate_log("XCODE_STATUS_UNKNOWN xcodebuild -checkFirstLaunchStatus did not answer in time, simctl not started, simulators counted as 0")
+        what = "did not answer in time or died" if rc < 0 else f"exited {rc}, not the {XCODE_NOT_DONE} of an unfinished first launch"
+        gate_log(f"XCODE_STATUS_UNKNOWN xcodebuild -checkFirstLaunchStatus {what}, simctl not started, simulators counted as 0")
     return 6
 
 
@@ -983,8 +1009,7 @@ def watch():
     if len(rows) > FLOOD_MAX:
         n = terminate_first_launch(rows)
         alert_raise("flood", n, f"XCODE_FLOOD {n} xcodebuild -runFirstLaunch processes of this user were waiting (more than {FLOOD_MAX}), terminated")
-    else:
-        alert_clear("flood", FLOOD_EPISODE)
+
 
 
 def simctl_booted():

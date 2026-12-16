@@ -37,12 +37,12 @@ FAKES = {
     "date": '[ -f "$F/clock" ] && [ "$*" = +%s ] && exec cat "$F/clock"; exec /bin/date "$@"',
     "sleep": '[ -f "$F/clock" ] || exec /bin/sleep 0.2\necho $(( $(cat "$F/clock") + $1 )) > "$F/clock.new"; mv "$F/clock.new" "$F/clock"\necho "$1" >> "$F/naps"\n[ -f "$F/on_sleep" ] && . "$F/on_sleep"; exit 0',
     "sysctl": 'case "$2" in hw.ncpu) echo 16 ;; vm.loadavg) l=$(cat "$F/load"); echo "{ $l $l $l }" ;; esac',
-    "ps": 'case "$*" in "-Ao pri=,pcpu=,comm=") cat "$F/pri" ;; "-Ao pid=,command=") cat "$F/tests" ;; "-Ao pid=,ucomm=,command=") cat "$F/ucomms" "$F/javas" 2>/dev/null; for p in $(cat "$F/builds"); do echo "$p java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/} java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; exit 0 ;; "-Ao pid=,uid=,etime=,command=") [ -f "$F/real_ps" ] && exec /bin/ps "$@"; [ -f "$F/xps_slow" ] && /bin/sleep "$(cat "$F/xps_slow")"; cat "$F/xps" 2>/dev/null; exit 0 ;; *) [ -f "$F/no_ps" ] && exit 1; exec /bin/ps "$@" ;; esac',
+    "ps": 'case "$*" in "-Ao pri=,pcpu=,comm=") cat "$F/pri" ;; "-Ao pid=,command=") cat "$F/tests" ;; "-Ao pid=,ucomm=,command=") cat "$F/ucomms" "$F/javas" 2>/dev/null; for p in $(cat "$F/builds"); do echo "$p java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/} java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; exit 0 ;; "-Ao pid=,uid=,etime=,command=") [ -f "$F/real_ps" ] && { /bin/ps "$@" | /usr/bin/grep -F " $F/bin/xcodebuild "; exit 0; }; [ -f "$F/xps_slow" ] && /bin/sleep "$(cat "$F/xps_slow")"; cat "$F/xps" 2>/dev/null; exit 0 ;; *) [ -f "$F/no_ps" ] && exit 1; exec /bin/ps "$@" ;; esac',
     "pgrep": 'case "$2" in *qemu*) cat "$F/emus" ;; *GradleWrapperMain*) cat "$F/builds"; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/}"; done ;; esac; exit 0',
     "lsof": 'for p in $(echo "$3" | tr , " "); do [ -f "$F/cwd/$p" ] && printf "p%s\\nfcwd\\nn%s\\n" "$p" "$(cat "$F/cwd/$p")"; done; exit 0',
     "xcrun": 'cat "$F/sims"',
     # the real xcodebuild must never run in a test: this one only answers -checkFirstLaunchStatus (exit code from xcode_rc, default 0) and logs every call
-    "xcodebuild": 'echo "$*" >> "$F/xcodebuild_calls"; [ "$*" = -checkFirstLaunchStatus ] || exit 64; [ -f "$F/xcode_hang" ] && { echo $$ >> "$F/fake_pids"; exec /bin/sleep 600; }; exit "$(cat "$F/xcode_rc" 2>/dev/null || echo 0)"',
+    "xcodebuild": 'echo "$*" >> "$F/xcodebuild_calls"; [ "$*" = -checkFirstLaunchStatus ] || exit 64; [ -f "$F/xcode_leave" ] && { ( /usr/bin/perl -e \'use POSIX qw(setsid); setsid(); exec { "/usr/bin/perl" } $ARGV[0], "-e", "sleep 600", "--", "-runFirstLaunch"\' "$F/bin/xcodebuild" </dev/null >/dev/null 2>&1 & echo $! >> "$F/fake_pids"; p=$!; for i in $(seq 40); do /bin/ps -p $p -o command= | grep -q \'xcodebuild -e sleep\' && break; /bin/sleep 0.05; done ); }; [ -f "$F/xcode_hang" ] && { echo $$ >> "$F/fake_pids"; exec /bin/sleep 600; }; exit "$(cat "$F/xcode_rc" 2>/dev/null || echo 0)"',
     # orca stands for the Orca CLI that posts to Slack: logs its arguments and the text, answers orca_rc (default 0), orca_sleep seconds late
     "orca": 'echo "$*" >> "$F/orca_calls"; [ "$4" = --text-file ] && cp "$5" "$F/orca_text_$(wc -l < "$F/orca_calls" | tr -d " ")"; [ -f "$F/orca_sleep" ] && /bin/sleep "$(cat "$F/orca_sleep")"; exit "$(cat "$F/orca_rc" 2>/dev/null || echo 0)"',
     "memory_pressure": 'echo "System-wide memory free percentage: $(cat "$F/mem")%"',
@@ -56,6 +56,7 @@ class World:
         self.dir = os.path.realpath(tempfile.mkdtemp(prefix="sched-"))
         self.keep_user_paths = False   # the old check.sh (check.before.sh) gets /Users/u/… as written
         test.addCleanup(shutil.rmtree, self.dir, True)
+        test.addCleanup(self.drain)   # (runs first: cleanups run last to first)
         self.f, self.d = self.dir + "/fake", self.dir + "/mac-load"
         for p in ("bin", "cwd", "run"):
             os.makedirs(f"{self.f}/{p}")
@@ -69,6 +70,11 @@ class World:
         self.state(load="2.00", fg=0, emus=[], builds=[], tests=[], sims=[], mem=60, **({"clock": T0} if clock else {}))
         self.state(**state)
         self.write("history.log", "")
+
+    def drain(self, seconds=10):
+        """Waits until nothing of this fake Mac is running any more (a watchdog or an alert sender that check.sh started in the background):
+        after its folder is gone it would find the real tools and the real process list."""
+        wait_for(lambda: subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True).returncode != 0, seconds)
 
     def at(self, path):
         """/Users/u/… in the test text means the same place under this fake Mac's home (a temporary folder). Names also follow the
@@ -2531,7 +2537,9 @@ class FirstLaunchGate(unittest.TestCase):
       alert                one post per episode however many calls (also 8 at once); text has the mention and the command; goes away when the status is 0
                            and then a new episode posts again; a failed post is tried again after 300 s, not on every call; no alert.json / a broken
                            one posts nothing and breaks nothing; a broken state file does not break anything
-      hangs                a status check that never ends is cut at 5 s, killed, simctl not started, SIM_WHY=xcode_status_unknown, no alert, cached
+      hangs                a status check that never ends is cut at 10 s, killed, simctl not started, SIM_WHY=xcode_status_unknown, no alert, cached (20 s)
+      other codes          an exit code that is not 0 or 69 (64 usage, 1 xcode-select): exit 6, SIM_WHY=xcode_status_unknown, no alert, the code in gate.log
+      leaves a child       a status check that leaves a stuck runFirstLaunch behind: gone
       cannot start         no xcodebuild at all: simctl is asked as before
       slow Slack           the caller never waits for the post
       no queue folder      (cannot be written): the marker and the exit code still work"""
@@ -2641,21 +2649,56 @@ class FirstLaunchGate(unittest.TestCase):
             def fake(argv, limit):
                 calls.append(argv)
                 return 69, "ok"
-            with mock.patch.object(ticket, "QUEUE", tmp), mock.patch.object(ticket, "run_limited", fake):
-                for age, asked in ((0, 0), (59, 0), (60, 1), (61, 1), (-1, 1)):
-                    del calls[:]
-                    with open(f"{tmp}/.xcode-status", "w") as f:
-                        f.write(f"{1000000 - age} 69\n")
-                    self.assertEqual(ticket.xcode_status(1000000), 69, age)
-                    self.assertEqual(len(calls), asked, f"{age} seconds old")
+            with mock.patch.object(ticket, "QUEUE", tmp), mock.patch.object(ticket, "run_limited", fake), mock.patch.object(ticket, "sweep_first_launch", lambda since: 0):
+                for code in (69, 0):   # an answer of 0 or 69 is kept for a minute
+                    for age, asked in ((0, 0), (59, 0), (60, 1), (61, 1), (-1, 1)):
+                        del calls[:]
+                        with open(f"{tmp}/.xcode-status", "w") as f:
+                            f.write(f"{1000000 - age} {code}\n")
+                        self.assertEqual(ticket.xcode_status(1000000), 69 if asked else code, (code, age))
+                        self.assertEqual(len(calls), asked, f"{code}, {age} seconds old")
+                for code in (-1, 64):   # anything else for 20 seconds
+                    for age, asked in ((19, 0), (20, 1)):
+                        del calls[:]
+                        with open(f"{tmp}/.xcode-status", "w") as f:
+                            f.write(f"{1000000 - age} {code}\n")
+                        ticket.xcode_status(1000000)
+                        self.assertEqual(len(calls), asked, f"{code}, {age} seconds old")
 
-    def test_a_status_check_that_cannot_start_lets_simctl_go_on(self):
+    def test_no_xcodebuild_at_all_lets_simctl_go_on_but_other_trouble_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(ticket, "QUEUE", tmp), mock.patch.object(ticket, "GATE_LOG", f"{tmp}/gate.log"):
-                self.assertEqual(ticket.run_limited([f"{tmp}/no-such-xcodebuild", "-checkFirstLaunchStatus"], 1), (None, "fail"))
-                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "fail")):
+                self.assertEqual(ticket.run_limited([f"{tmp}/no-such-xcodebuild", "-checkFirstLaunchStatus"], 1), (None, "missing"))
+                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "missing")):
                     self.assertEqual((ticket.xcode_status(5), ticket.xcode_gate()), (None, 0))
                 self.assertEqual(os.listdir(tmp), [])   # nothing remembered, nothing alerted
+                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "fail")):   # for example too many processes
+                    self.assertEqual((ticket.xcode_status(5), ticket.xcode_gate()), (-1, 6))
+
+    def test_another_exit_code_blocks_simctl_without_an_alert(self):
+        for code in ("1", "64", "70", "255"):
+            with self.subTest(code):
+                w = self.alerting(self.world(sims=[self.U1]))
+                w.put("xcode_rc", code)
+                rc, out, err, took = self.timed(w, "build")
+                self.assertEqual(rc, 0, err)
+                self.assertRegex(out, r" SIM=\? SIM_WHY=xcode_status_unknown\b")
+                self.assertEqual(self.pids(w), [], "simctl was started")
+                self.quiet(w)
+                self.assertEqual(self.lines(w, "orca_calls"), [], "only the code of an unfinished first launch posts")
+                log = self.gate_log(w)
+                self.assertEqual(len(log), 1, log)
+                self.assertRegex(log[0], rf"^\d+ XCODE_STATUS_UNKNOWN xcodebuild -checkFirstLaunchStatus exited {code}, not the 69 of an unfinished first launch, simctl not started")
+                self.assertEqual(self.call(w)[0], 6)
+
+    def test_a_status_check_that_leaves_a_stuck_child_behind(self):
+        w = self.world()
+        w.put("real_ps", "")
+        w.put("xcode_leave", "")
+        w.put("xcode_rc", "69")
+        self.assertEqual(self.call(w)[0], 5)
+        self.assertGreaterEqual(len(self.pids(w)), 1, "the fake child never started")
+        self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
 
     def test_one_alert_per_episode_and_it_says_what_to_do(self):
         w = self.alerting(self.world(sims=[self.U1]))
@@ -2745,6 +2788,13 @@ class FirstLaunchGate(unittest.TestCase):
                 self.assertEqual((rc, err), (5, b""))
                 self.assertTrue(wait_for(lambda: "ALERT_NOT_SENT" in "".join(self.gate_log(w))), self.gate_log(w))
                 self.assertEqual(self.lines(w, "orca_calls"), [])
+                for _ in range(2):   # five minutes later, twice: tried again quietly, the log has its one line
+                    time.sleep(0.5)
+                    w.write("queue/.alert-xcode", f"failed {int(time.time()) - 301} {int(time.time())} 69\n")
+                    self.forget(w)
+                    self.call(w)
+                time.sleep(1.0)
+                self.assertEqual("".join(self.gate_log(w)).count("ALERT_NOT_SENT"), 1, self.gate_log(w))
 
     def test_a_broken_state_file_is_survived(self):
         for what, text in (("garbage", "x y z w\n"), ("empty", ""), ("big", "pending " + "9" * 5000), ("negative", "failed -5 -5 -5\n"), ("three words", "failed 1 2\n")):
@@ -2756,14 +2806,15 @@ class FirstLaunchGate(unittest.TestCase):
                 rc, out, err = self.call(w)
                 self.assertEqual((rc, err), (5, b""))
                 self.assertTrue(self.posts(w), "a state that cannot be read counts as a failed try long ago")
+                self.assertIn("exit 69", "".join(self.lines(w, "orca_text_1")), "the text must not say exit 0")
 
     def test_a_status_check_that_hangs_is_cut_and_does_not_alert(self):
         w = self.alerting(self.world(sims=[self.U1]))
         w.put("xcode_hang", "")
         rc, out, err, took = self.timed(w, "build")
         self.assertEqual(rc, 0, err)
-        self.assertGreaterEqual(took, 4)
-        self.assertLessEqual(took, 10)
+        self.assertGreaterEqual(took, 9)
+        self.assertLessEqual(took, 16)
         self.assertRegex(out, r" SIM=\? SIM_WHY=xcode_status_unknown\b")
         self.assertIn("emulators=0/", out)
         self.assertTrue(self.gone(w), f"the hung status check was left running: {self.alive(w)}")
@@ -2772,7 +2823,7 @@ class FirstLaunchGate(unittest.TestCase):
         log = self.gate_log(w)
         self.assertEqual(len(log), 1, log)
         self.assertRegex(log[0], r"^\d+ XCODE_STATUS_UNKNOWN ")
-        rc, out, err, took = self.timed(w, "build")   # the answer is kept: no new wait of 5 seconds
+        rc, out, err, took = self.timed(w, "build")   # the answer is kept (20 s for this kind): no new wait of 10 seconds
         self.assertLess(took, 4)
         self.assertEqual(len(self.lines(w, "xcodebuild_calls")), 1)
         self.assertEqual(len(self.gate_log(w)), 1)
@@ -2817,7 +2868,8 @@ class FloodWatch(unittest.TestCase):
       check.sh     calls it in the background after a decision and does not wait for it"""
 
     world, gone, gate_log = SimctlTimeout.world, SimctlTimeout.gone, SimctlTimeout.gate_log
-    lines, posts, quiet, state = FirstLaunchGate.lines, FirstLaunchGate.posts, FirstLaunchGate.quiet, FirstLaunchGate.state
+    lines, posts, quiet, state, forget = FirstLaunchGate.lines, FirstLaunchGate.posts, FirstLaunchGate.quiet, FirstLaunchGate.state, FirstLaunchGate.forget
+    helper = SimctlTimeout.helper
     FAKE, CONF, pids, alive, reap = FirstLaunchGate.FAKE, FirstLaunchGate.CONF, SimctlTimeout.pids, SimctlTimeout.alive, SimctlTimeout.reap
     UID = os.getuid()
 
@@ -2846,6 +2898,13 @@ class FloodWatch(unittest.TestCase):
         e = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, **env}
         p = subprocess.run([sys.executable, f"{w.d}/ticket.py", "watch"], env=e, capture_output=True, timeout=60)
         return p.returncode, p.stdout, p.stderr
+
+    def again(self, w):
+        """a minute later: the watchdog looks again"""
+        try:
+            os.unlink(f"{w.d}/queue/.flood-watch")
+        except OSError:
+            pass
 
     def dead(self, procs, seconds=8):
         return wait_for(lambda: all(p.poll() is not None for p in procs), seconds)
@@ -2880,7 +2939,7 @@ class FloodWatch(unittest.TestCase):
         self.assertEqual(self.watch(w)[0], 0)
         self.assertTrue(all(p.poll() is None for p in procs), "20 is not more than 20")
         self.assertEqual(self.lines(w, "orca_calls"), [])
-        os.unlink(f"{w.d}/queue/.flood-watch")
+        self.again(w)
         # the rest of the list: 21 stuck ones, plus everything that must never be touched (all real processes too)
         procs += self.stuck(w, 1)
         spared = self.stuck(w, 8)
@@ -2921,7 +2980,7 @@ class FloodWatch(unittest.TestCase):
             with self.subTest(age_now):
                 q = self.stuck(None, 1, ignore_term=True)[0]
                 text = self.row(q.pid, cmd, age=f"{age_now // 60:02d}:{age_now % 60:02d}")
-                with mock.patch.object(ticket, "ps_text", lambda: text):
+                with mock.patch.object(ticket, "ps_text", lambda timeout=10: text):
                     ticket.terminate_first_launch([(q.pid, 1000, cmd)], 0.3)
                 self.assertEqual(self.dead([q], 2), killed)
         p.kill()
@@ -2944,29 +3003,34 @@ class FloodWatch(unittest.TestCase):
         self.assertTrue(self.dead(procs))
 
     def test_one_alert_per_episode(self):
-        w = World(self, clock=False)
+        w = self.world()
         w.write("alert.json", self.CONF)
         for round in range(2):
             procs = self.stuck(w, 22)
             self.listing(w, procs)
             self.watch(w)
             self.assertTrue(self.dead(procs))
-            os.unlink(f"{w.d}/queue/.flood-watch")
+            self.again(w)
         self.assertTrue(self.posts(w))
         self.quiet(w)
         self.assertEqual(len(self.lines(w, "orca_calls")), 1, "the second flood within the hour posted again")
         self.assertTrue(wait_for(lambda: (self.state(w, "flood") or [""])[0] == "posted"))
-        self.listing(w, [])   # it stopped, but less than an hour has passed: the episode stays
+        self.listing(w, [])   # it stopped: a quiet look does not end the episode (a panel that keeps starting one a minute would post every hour)
+        self.again(w)
         self.watch(w)
         self.assertIsNotNone(self.state(w, "flood"))
-        start = self.state(w, "flood")[2]
-        w.write("queue/.alert-flood", f"posted {int(time.time()) - 4000} {int(time.time()) - 4000} 22\n")   # an hour later and quiet: over
-        os.unlink(f"{w.d}/queue/.flood-watch")
-        self.watch(w)
+        w.put("xcode_rc", "0")   # Xcode is fine again, but the episode is less than an hour old: it stays
+        p = self.helper(w)
+        p.communicate(timeout=20)
+        self.assertIsNotNone(self.state(w, "flood"))
+        w.write("queue/.alert-flood", f"posted {int(time.time()) - 4000} {int(time.time()) - 4000} 22\n")   # an hour later and Xcode fine: over
+        self.forget(w)
+        p = self.helper(w)
+        p.communicate(timeout=20)
         self.assertIsNone(self.state(w, "flood"))
         procs = self.stuck(w, 22)
         self.listing(w, procs)
-        os.unlink(f"{w.d}/queue/.flood-watch")
+        self.again(w)
         self.watch(w)
         self.assertTrue(self.posts(w, 2), "a new episode posts again")
 

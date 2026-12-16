@@ -26,7 +26,7 @@
 # simctl: limited to 10 seconds by ticket.py simctl-booted; on a timeout simulators count as 0 and SIM=? is added to the output (README.md: "simctl has a time limit").
 #   Before it, ticket.py asks `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s): while Xcode's first-launch tasks are not done simctl is not started at all
 #   (every call would start another stuck `xcodebuild -runFirstLaunch`), simulators count as 0 and `SIM=? SIM_WHY=xcode_first_launch_not_done` is added
-#   (`SIM_WHY=xcode_status_unknown` when the status check itself hangs). One Slack alert per episode; a watchdog terminates more than 20 stuck ones (README.md).
+#   (`SIM_WHY=xcode_status_unknown` when the status check hangs or gives another answer than 0 or 69, and then no alert). One Slack alert per episode; a watchdog terminates more than 20 stuck ones (README.md).
 # Known limit: a simulator cannot be traced to who started it, so it is left out of the project share and only counts toward the Mac total.
 MAX_EMU=2; MAX_BUILD=3; MAX_TEST=4
 D=$(dirname "$0")
@@ -194,7 +194,7 @@ fi
 # One UDID line per booted simulator, in SIMS. simctl can hang (after an Xcode update `xcrun simctl` waits for an admin password for ever),
 # so ticket.py runs it with a limit of 10 seconds and kills its whole process tree on a timeout. A timeout (or a ticket.py that cannot
 # do it) counts as 0 simulators and sets SIM_RC to non-zero, which adds SIM=? to the output; ticket.py writes the line in gate.log.
-# SIM_RC 5 = Xcode's first launch is not done, 6 = the status check did not answer: simctl was not started at all (SIM_WHY says which).
+# SIM_RC 5 = Xcode's first launch is not done, 6 = the status check did not answer or said something else: simctl was not started at all (SIM_WHY says which).
 # Read it before the lock is taken (check()), so a slow simctl never holds the lock others wait for. fd 9 is closed for it.
 read_sims() {
   SIMS=$(python3 "$D/ticket.py" simctl-booted 2>/dev/null 9>&- </dev/null); SIM_RC=$?
