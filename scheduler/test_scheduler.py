@@ -52,7 +52,7 @@ FAKES = {
     # the real xcodebuild must never run in a test: this one only answers -checkFirstLaunchStatus (exit code from xcode_rc, default 0) and logs every call
     "xcodebuild": 'echo "$*" >> "$F/xcodebuild_calls"; [ "$*" = -checkFirstLaunchStatus ] || exit 64; [ -f "$F/xcode_leave" ] && { ( /usr/bin/perl -e \'use POSIX qw(setsid); setsid(); exec { "/usr/bin/perl" } $ARGV[0], "-e", "sleep 600", "--", "-runFirstLaunch"\' "$F/bin/xcodebuild" </dev/null >/dev/null 2>&1 & echo $! >> "$F/fake_pids"; p=$!; for i in $(seq 40); do /bin/ps -p $p -o command= | grep -q \'xcodebuild -e sleep\' && break; /bin/sleep 0.05; done ); }; [ -f "$F/xcode_hang" ] && { echo $$ >> "$F/fake_pids"; exec /bin/sleep 600; }; exit "$(cat "$F/xcode_rc" 2>/dev/null || echo 0)"',
     # orca stands for the Orca CLI that posts to Slack: logs its arguments and the text, answers orca_rc (default 0), orca_sleep seconds late
-    "orca": 'echo "$*" >> "$F/orca_calls"; [ "$4" = --text-file ] && cp "$5" "$F/orca_text_$(wc -l < "$F/orca_calls" | tr -d " ")"; [ -f "$F/orca_sleep" ] && /bin/sleep "$(cat "$F/orca_sleep")"; exit "$(cat "$F/orca_rc" 2>/dev/null || echo 0)"',
+    "orca": 'n=$(( $(cat "$F/orca_calls" 2>/dev/null | wc -l) + 1 )); [ "$4" = --text-file ] && cp "$5" "$F/orca_text_$n"; echo "$*" >> "$F/orca_calls"; [ -f "$F/orca_sleep" ] && /bin/sleep "$(cat "$F/orca_sleep")"; exit "$(cat "$F/orca_rc" 2>/dev/null || echo 0)"',
     "memory_pressure": 'echo "System-wide memory free percentage: $(cat "$F/mem")%"',
 }
 
@@ -2949,6 +2949,7 @@ class FirstLaunchGate(unittest.TestCase):
                 rc, out, err = self.call(w)
                 self.assertEqual((rc, err), (5, b""))
                 self.assertTrue(self.posts(w), "a state that cannot be read counts as a failed try long ago")
+                self.assertTrue(wait_for(lambda: self.lines(w, "orca_text_1")), "the fake orca copies the text a moment after it logs the call")
                 self.assertIn("exit 69", "".join(self.lines(w, "orca_text_1")), "the text must not say exit 0")
 
     def test_a_status_check_that_hangs_is_cut_and_does_not_alert(self):
