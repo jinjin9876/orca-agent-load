@@ -30,6 +30,8 @@ STALE = 180      # a waiter touches its ticket every 20 seconds; one untouched f
 HOLD = 90        # how long a slot is held after OK until the process shows up
 try:
     LOCK_WAIT = float(os.environ.get("TICKET_LOCK_WAIT", 60))
+    if not 0 <= LOCK_WAIT < float("inf"):   # also nan, inf and negative
+        raise ValueError
 except ValueError:   # a wrong value must not stop every command of this file (simctl-booted included)
     LOCK_WAIT = 60.0
 SIM_LIMIT = 10   # seconds simctl may take (an Xcode update can make it wait for an admin password for ever)
@@ -489,6 +491,7 @@ def read_simctl(limit):
     def stop(signum, _frame):
         st["sig"] = st["sig"] or signum
         if not st["busy"]:
+            st["busy"] = True   # from now on every further signal only leaves a note
             sys.exit(128 + signum)   # the finally below kills the tree
     # a signal the caller ignores on purpose (nohup, a background job) stays ignored
     old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
@@ -530,6 +533,7 @@ def read_simctl(limit):
                 status = "timeout"
             else:
                 status = "ok" if code == 0 else "fail"
+        st["busy"] = True   # (also when the body ends normally: nothing may raise between here and the cleanup)
     except OSError:   # xcrun could not be started, or the pipe broke
         status = "fail"
     finally:
@@ -585,14 +589,17 @@ def sim_down(limit):
     """Remembers the timeout in queue/.simctl-timeout (so the next minute does not start simctl again) and writes the gate.log line. Never raises."""
     now = int(time.time())
     before = last_timeout()
+    tmp = f"{SIM_DOWN}.{os.getpid()}"
     try:
         os.makedirs(QUEUE, exist_ok=True)
-        tmp = f"{SIM_DOWN}.{os.getpid()}"
         with open(tmp, "w") as f:
             f.write(f"{now}\n")
         os.replace(tmp, SIM_DOWN)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp)   # no half-written file left behind
+        except OSError:
+            pass
     sim_log(limit, now, before)
 
 

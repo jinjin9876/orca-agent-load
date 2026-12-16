@@ -2302,11 +2302,14 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
 
     def test_a_wrong_lock_wait_setting_does_not_stop_simctl_counting(self):
         w = self.world(sims=[self.U1])
-        for v in ("abc", "", "1e", "nan"):
+        for v, want in (("abc", 60.0), ("", 60.0), ("1e", 60.0), ("nan", 60.0), ("inf", 60.0), ("-1", 60.0), ("5", 5.0), ("0", 0.0)):
             with self.subTest(v):
-                p = self.helper(w, TICKET_LOCK_WAIT=v)
-                out, err = p.communicate(timeout=10)
-                self.assertEqual((p.returncode, self.U1.encode() in out), (0, True), err)
+                e = {"PATH": "/usr/bin:/bin", "TICKET_LOCK_WAIT": v}
+                got = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {w.d!r}); import ticket; print(ticket.LOCK_WAIT)"], env=e, capture_output=True, text=True)
+                self.assertEqual((got.returncode, got.stdout.strip()), (0, str(want)), got.stderr)
+        p = self.helper(w, TICKET_LOCK_WAIT="abc")
+        out, err = p.communicate(timeout=10)
+        self.assertEqual((p.returncode, self.U1.encode() in out), (0, True), err)
 
     def test_limit_setting_only_lowers(self):
         for raw, want in ((None, 10), ("", 10), ("3", 3), ("10", 10), ("1", 1), ("11", 10), ("0", 10), ("99", 10), ("-1", 10), ("abc", 10), ("2.5", 10), ("03", 10), (" 4", 10)):
@@ -2353,6 +2356,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
         os.remove(down)
         os.mkdir(down)                        # the memory file cannot be written or read either (a folder is in its place): still quiet
         self.assertEqual(self.helper(w, MAC_LOAD_SIMCTL_TIMEOUT="1").wait(timeout=20), 4)
+        self.assertEqual([n for n in os.listdir(f"{w.d}/queue") if n.startswith(".simctl-timeout.")], [], "no half-written file is left behind")
         self.assertTrue(self.gone(w))
 
     def test_child_holding_the_pipe_after_simctl_ended(self):
