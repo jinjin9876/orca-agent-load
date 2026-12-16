@@ -82,8 +82,8 @@ class World:
     def drain(self, seconds=10):
         """Waits until nothing of this fake Mac is running any more (a watchdog or an alert sender that check.sh started in the background):
         after its folder is gone it would find the real tools and the real process list."""
-        if not wait_for(lambda: subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True).returncode != 0, seconds):
-            for pid in subprocess.run(["/usr/bin/pgrep", "-f", self.dir], capture_output=True, text=True).stdout.split():   # (only what has this fake Mac's own folder in its command)
+        if not wait_for(lambda: subprocess.run(["/usr/bin/pgrep", "-U", str(os.getuid()), "-f", self.dir], capture_output=True).returncode != 0, seconds):
+            for pid in subprocess.run(["/usr/bin/pgrep", "-U", str(os.getuid()), "-f", self.dir], capture_output=True, text=True).stdout.split():   # (only what has this fake Mac's own folder in its command)
                 try:
                     os.kill(int(pid), signal.SIGKILL)
                 except OSError:
@@ -2749,6 +2749,55 @@ class FirstLaunchGate(unittest.TestCase):
         self.call(w)
         self.assertTrue(self.posts(w, n + 1))
 
+    def test_a_post_that_timed_out_is_unsure_and_one_that_died_in_the_middle_leaves_unsure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(f"{tmp}/alert.json", "w") as f:
+                json.dump(self.CONF, f)
+            os.makedirs(f"{tmp}/queue")
+            seen = []
+            def post(argv, limit):
+                with open(f"{tmp}/queue/.alert-xcode") as f:
+                    seen.append(f.read().split()[0])   # what the file says while the post goes on
+                return (None, "timeout") if len(seen) == 1 else (0, "ok")
+            with mock.patch.multiple(ticket, QUEUE=f"{tmp}/queue", ALERT_CONF=f"{tmp}/alert.json", GATE_LOG=f"{tmp}/gate.log"), \
+                    mock.patch.object(ticket, "run_limited", post), mock.patch.object(ticket, "orca_command", lambda: "/x/orca"):
+                for text in ("pending 100 100 69\n", "failed 100 100 69\n"):
+                    del seen[:]
+                    with open(f"{tmp}/queue/.alert-xcode", "w") as f:
+                        f.write(text)
+                    ticket.alert_send("xcode", "69")
+                    self.assertEqual(seen, ["unsure"])
+                    with open(f"{tmp}/queue/.alert-xcode") as f:
+                        self.assertEqual(f.read().split()[0], "unsure")   # a timeout: it may have been posted
+                    with open(f"{tmp}/queue/.alert-xcode", "w") as f:
+                        f.write("failed 100 100 69\n")
+                    ticket.alert_send("xcode", "69")
+                    with open(f"{tmp}/queue/.alert-xcode") as f:
+                        self.assertEqual(f.read().split()[0], "posted")
+                    os.unlink(f"{tmp}/queue/.alert-xcode")
+            self.assertEqual(len([l for l in open(f"{tmp}/gate.log") if "ALERT_NOT_SENT" in l]), 1, "logged once for the first try")
+
+    def test_a_state_file_that_is_not_text_counts_as_a_failed_try_not_as_posted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(f"{tmp}/.alert-xcode", "wb") as f:
+                f.write(b"\xff\xfe\xc3\x28")
+            with mock.patch.object(ticket, "QUEUE", tmp):
+                self.assertEqual(ticket.read_alert("xcode")[0], "failed")
+            os.unlink(f"{tmp}/.alert-xcode")
+            os.makedirs(f"{tmp}/.alert-xcode")
+            with mock.patch.object(ticket, "QUEUE", tmp):
+                self.assertEqual(ticket.read_alert("xcode")[0], "posted")   # a folder: cannot be read, so it must not post
+
+    def test_hard_links_that_do_not_work_fall_back_to_an_exclusive_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = []
+            with mock.patch.multiple(ticket, QUEUE=tmp, GATE_LOG=f"{tmp}/gate.log"), mock.patch.object(ticket.os, "link", side_effect=PermissionError), \
+                    mock.patch.object(ticket, "start_sender", lambda kind, detail: sent.append((kind, detail))):
+                ticket.alert_raise("xcode", 69, "XCODE_FIRST_LAUNCH_NOT_DONE test")
+                ticket.alert_raise("xcode", 69, "XCODE_FIRST_LAUNCH_NOT_DONE test")
+                self.assertEqual(ticket.read_alert("xcode")[0], "pending")
+            self.assertEqual(sent, [("xcode", 69)], "one episode, one sender")
+
     def test_a_state_file_that_cannot_be_read_never_posts(self):
         w = self.alerting(self.world())
         w.put("xcode_rc", "69")
@@ -2915,7 +2964,7 @@ class FirstLaunchGate(unittest.TestCase):
         log = self.gate_log(w)
         self.assertEqual(len(log), 1, log)
         self.assertRegex(log[0], r"^\d+ XCODE_STATUS_UNKNOWN ")
-        rc, out, err, took = self.timed(w, "build")   # the answer is kept (20 s for this kind): no new wait of 10 seconds
+        rc, out, err, took = self.timed(w, "build")   # the answer is kept (60 s for this kind): no new wait of 10 seconds
         self.assertLess(took, 4)
         self.assertEqual(len(self.lines(w, "xcodebuild_calls")), 1)
         self.assertEqual(len(self.gate_log(w)), 1)

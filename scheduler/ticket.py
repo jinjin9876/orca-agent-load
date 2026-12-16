@@ -616,7 +616,7 @@ def sim_down(limit):
 # queues on authd. So simctl is not started at all until `xcodebuild -checkFirstLaunchStatus` (which does not prompt) says 0.
 XCODE_LIMIT = 10     # seconds the status check may take (it answers at once; a cold start of a busy Mac may take a few seconds)
 XCODE_CACHE = 60     # seconds an answer is kept (queue/.xcode-status)
-XCODE_CACHE_UNKNOWN = 20   # ... but an unknown exit code is asked again sooner (one that hung or died is kept the full 60 s: each hang costs a caller 20 s)
+XCODE_CACHE_UNKNOWN = 20   # ... but an unknown exit code is asked again sooner (one that hung or died is kept the full 60 s: each hang costs a caller up to 23 s)
 XCODE_NOT_DONE = 69  # the exit code of `xcodebuild -checkFirstLaunchStatus` while the first-launch tasks are not done (EX_UNAVAILABLE)
 FLOOD_MAX = 20       # more of this user's `xcodebuild -runFirstLaunch` than this are waiting: kill them and alert
 FLOOD_EVERY = 60     # seconds between two looks of the watchdog (queue/.flood-watch)
@@ -791,7 +791,7 @@ def sweep_first_launch(since):
 
 # ---- alerts: one post per episode -------------------------------------------------------------------------------------------------------
 # queue/.alert-<kind> holds "<state> <time of the last try> <time the episode started> <detail>"; state is pending (made, not tried yet), posted, failed
-# (refused at once) or unsure (the post timed out: it may have been made);
+# (refused at once) or unsure (being posted right now, or the post timed out: it may have been made);
 # detail is the number the text names (the exit code of the status check, or how many processes were terminated).
 # Only the one that creates the file (O_EXCL) starts an episode, and only a sender holding queue/.alert-<kind>.lock writes the state after that,
 # so two checks that see the same trouble at once leave one post. The post is made by a separate process (`ticket.py alert-send`), detached: the
@@ -800,7 +800,7 @@ def read_alert(kind):
     """(state, time of last try, start, detail) or None if there is no episode. A file that cannot be read counts as a failed try long ago
     (its detail, 0, is not used: the sender takes the detail from its arguments). A file that is there but cannot be opened counts as posted."""
     try:
-        with open(qpath(f".alert-{kind}")) as f:
+        with open(qpath(f".alert-{kind}"), errors="replace") as f:
             text = f.read(256)
     except FileNotFoundError:
         return None
@@ -822,6 +822,9 @@ def alert_clear(kind, min_age=0):
     try:
         with open(qpath(f".alert-{kind}.lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = read_alert(kind)   # (it may be another episode by now)
+            if st is None or int(time.time()) - st[2] < min_age:
+                return
             for name in (f".alert-{kind}-logged", f".alert-{kind}"):   # the stamp first: a new episode between the two keeps its own
                 try:
                     os.unlink(qpath(name))
@@ -853,9 +856,16 @@ def alert_raise(kind, detail, log_line):
             os.makedirs(QUEUE, exist_ok=True)
             with open(tmp, "w") as f:
                 f.write(f"pending {now} {now} {detail}\n")
-            os.link(tmp, qpath(f".alert-{kind}"))
+            try:
+                os.link(tmp, qpath(f".alert-{kind}"))
+            except FileExistsError:
+                return   # somebody else just started this episode
+            except OSError:   # no hard links on this disk: create it exclusively and write into it (a reader may see it empty for a moment: that counts as garbage, see read_alert)
+                fd = os.open(qpath(f".alert-{kind}"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                with os.fdopen(fd, "w") as f:
+                    f.write(f"pending {now} {now} {detail}\n")
         except FileExistsError:
-            return   # somebody else just started this episode
+            return
         except OSError:
             return   # queue/ cannot be written: no memory of the episode, so neither a post nor a gate.log line (it would come on every call)
         finally:
@@ -906,12 +916,23 @@ def alert_send(kind, detail="0"):
     refuses at once and the state becomes failed, to be tried again later (from a call that does run in a bot) after ALERT_RETRY seconds.
     alert.json (not in the repository) names the channel and the mention; without it nothing is posted."""
     import fcntl
+    lock = None
     try:
         os.makedirs(QUEUE, exist_ok=True)
         lock = open(qpath(f".alert-{kind}.lock"), "a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (OSError, BlockingIOError):
+        if lock is not None:
+            lock.close()
         return   # another sender is working
+    try:
+        _alert_send(kind, detail)
+    finally:
+        lock.close()   # (a process that ends closes it anyway; a test that calls this in its own process does not)
+
+
+def _alert_send(kind, detail):
+    """The part of alert_send that runs with the lock held."""
     st = read_alert(kind)
     now = int(time.time())
     if st is None or st[0] == "posted" or (st[0] in ("failed", "unsure") and 0 <= now - st[1] < (ALERT_UNSURE if st[0] == "unsure" else ALERT_RETRY)):
@@ -934,8 +955,9 @@ def alert_send(kind, detail="0"):
     orca = orca_command()
     if orca is None:
         return done("failed", f"ALERT_NOT_SENT {kind}: no orca command found, nothing posted")
-    # the try is written first: if it cannot be written the answer could not be either, and the post would repeat on every call
-    if not write_atomic(qpath(f".alert-{kind}"), f"pending {int(time.time())} {start} {detail}\n"):
+    # the try is written first, as "unsure" (it may be posted when this process is killed in the middle): if it cannot be written the answer could not be
+    # either, and the post would repeat on every call
+    if not write_atomic(qpath(f".alert-{kind}"), f"unsure {int(time.time())} {start} {detail}\n"):
         return
     text = qpath(f".alert-{kind}.txt")
     if not write_atomic(text, alert_text(kind, detail, mention) + "\n"):
@@ -970,7 +992,7 @@ def xcode_status(now):
     rc, how = run_limited(["xcodebuild", "-checkFirstLaunchStatus"], XCODE_LIMIT)
     if how == "missing":
         return None
-    if how != "ok":   # (a check that answered leaves nothing behind; sweeping then could kill a `xcodebuild -runFirstLaunch` you just started by hand)
+    if how == "timeout":   # (a check that answered leaves nothing behind; sweeping then could kill a `xcodebuild -runFirstLaunch` you just started by hand)
         try:
             sweep_first_launch(began)
         except Exception:
