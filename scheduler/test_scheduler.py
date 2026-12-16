@@ -2671,7 +2671,7 @@ class FirstLaunchGate(unittest.TestCase):
                             f.write(f"{1000000 - age} {code}\n")
                         self.assertEqual(ticket.xcode_status(1000000), 69 if asked else code, (code, age))
                         self.assertEqual(len(calls), asked, f"{code}, {age} seconds old")
-                for code, keep in ((-1, 60), (64, 20), (1, 20)):   # a check that hung or died for a minute (each hang costs a caller 20 s), another code for 20 seconds
+                for code, keep in ((-1, 60), (64, 20), (1, 20)):   # a check that hung or died for a minute (each hang costs a caller up to 23 s), another code for 20 seconds
                     for age, asked in ((keep - 1, 0), (keep, 1)):
                         del calls[:]
                         with open(f"{tmp}/.xcode-status", "w") as f:
@@ -2734,8 +2734,10 @@ class FirstLaunchGate(unittest.TestCase):
         w.put("orca_rc", "1")
         w.put("orca_sleep", "11")   # it may have been posted anyway
         self.call(w)
-        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "unsure", 30), self.state(w))
+        self.assertTrue(wait_for(lambda: "ALERT_NOT_SENT" in "".join(self.gate_log(w)), 40), self.gate_log(w))   # (the state says "unsure" from the start of the post: wait for its end)
+        self.assertEqual((self.state(w) or [""])[0], "unsure")
         n = len(self.lines(w, "orca_calls"))
+        self.assertEqual(n, 1)
         start = self.state(w)[2]
         w.write("queue/.alert-xcode", f"unsure {int(time.time()) - 3000} {start} 69\n")   # 50 minutes later: still not
         self.forget(w)

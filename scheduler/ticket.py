@@ -845,12 +845,12 @@ def start_sender(kind, detail):
 
 def alert_raise(kind, detail, log_line):
     """The trouble is there. First time of an episode: write the state, one gate.log line and start the post. Later: at most one gate.log line
-    every LOG_EVERY seconds, and a post that failed (or got stuck) is tried again after ALERT_RETRY seconds."""
+    every LOG_EVERY seconds, and a post that failed is tried again after ALERT_RETRY seconds (one that was cut short or timed out after ALERT_UNSURE)."""
     now = int(time.time())
     st = read_alert(kind)
     if st is None:
         # the file is written complete and then linked into place: link() fails if one exists (exactly one starts the episode), and nobody ever
-        # sees an empty file
+        # sees an empty file (where hard links do not work, see below, a reader may see it empty for a moment)
         tmp = qpath(f".alert-{kind}.{os.getpid()}.new")
         try:
             os.makedirs(QUEUE, exist_ok=True)
@@ -862,8 +862,12 @@ def alert_raise(kind, detail, log_line):
                 return   # somebody else just started this episode
             except OSError:   # no hard links on this disk: create it exclusively and write into it (a reader may see it empty for a moment: that counts as garbage, see read_alert)
                 fd = os.open(qpath(f".alert-{kind}"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                with os.fdopen(fd, "w") as f:
-                    f.write(f"pending {now} {now} {detail}\n")
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(f"pending {now} {now} {detail}\n")
+                except OSError:   # (a full disk): no empty file left behind, or every call would start a sender for it
+                    os.unlink(qpath(f".alert-{kind}"))
+                    raise
         except FileExistsError:
             return
         except OSError:
