@@ -13,6 +13,22 @@ SRC = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SRC)
 import autoscale, ticket, wait_report
 
+# The real xcodebuild, xcrun and orca must never run in these tests. Every fake PATH has this folder behind the fakes and in front of the system
+# folders: a tool without a fake lands here, writes `hit` and fails (tearDownModule fails the whole run if there is one).
+POISON = tempfile.mkdtemp(prefix="sched-poison-")
+for _name in ("xcodebuild", "xcrun", "orca", "simctl"):
+    with open(f"{POISON}/{_name}", "w") as _f:
+        _f.write(f'#!/bin/bash\necho "$0 $*" >> "{POISON}/hit"\nexit 99\n')
+    os.chmod(f"{POISON}/{_name}", 0o755)
+os.environ["PATH"] = f"{POISON}:" + os.environ.get("PATH", "/usr/bin:/bin")
+
+
+def tearDownModule():
+    hit = os.path.exists(f"{POISON}/hit") and open(f"{POISON}/hit").read()
+    shutil.rmtree(POISON, True)
+    assert not hit, f"a real xcodebuild, xcrun, simctl or orca would have run: {hit}"
+
+
 T0 = 1796190000
 GOOD = {"version": 1, "emulator": 2, "build": 3, "quick": 1, "auto": True, "preset": "current", "priority": [], "focus": None,
         "projects": {"demo-ios": "alpha", "demo-board": "epsilon"}}
@@ -21,10 +37,14 @@ FAKES = {
     "date": '[ -f "$F/clock" ] && [ "$*" = +%s ] && exec cat "$F/clock"; exec /bin/date "$@"',
     "sleep": '[ -f "$F/clock" ] || exec /bin/sleep 0.2\necho $(( $(cat "$F/clock") + $1 )) > "$F/clock.new"; mv "$F/clock.new" "$F/clock"\necho "$1" >> "$F/naps"\n[ -f "$F/on_sleep" ] && . "$F/on_sleep"; exit 0',
     "sysctl": 'case "$2" in hw.ncpu) echo 16 ;; vm.loadavg) l=$(cat "$F/load"); echo "{ $l $l $l }" ;; esac',
-    "ps": 'case "$*" in "-Ao pri=,pcpu=,comm=") cat "$F/pri" ;; "-Ao pid=,command=") cat "$F/tests" ;; "-Ao pid=,ucomm=,command=") cat "$F/ucomms" "$F/javas" 2>/dev/null; for p in $(cat "$F/builds"); do echo "$p java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/} java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; exit 0 ;; *) [ -f "$F/no_ps" ] && exit 1; exec /bin/ps "$@" ;; esac',
+    "ps": 'case "$*" in "-Ao pri=,pcpu=,comm=") cat "$F/pri" ;; "-Ao pid=,command=") cat "$F/tests" ;; "-Ao pid=,ucomm=,command=") cat "$F/ucomms" "$F/javas" 2>/dev/null; for p in $(cat "$F/builds"); do echo "$p java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/} java /x/bin/java -cp x org.gradle.wrapper.GradleWrapperMain"; done; exit 0 ;; "-Ao pid=,uid=,etime=,command=") [ -f "$F/real_ps" ] && exec /bin/ps "$@"; [ -f "$F/xps_slow" ] && /bin/sleep "$(cat "$F/xps_slow")"; cat "$F/xps" 2>/dev/null; exit 0 ;; *) [ -f "$F/no_ps" ] && exit 1; exec /bin/ps "$@" ;; esac',
     "pgrep": 'case "$2" in *qemu*) cat "$F/emus" ;; *GradleWrapperMain*) cat "$F/builds"; for f in "$F"/run/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/}"; done ;; esac; exit 0',
     "lsof": 'for p in $(echo "$3" | tr , " "); do [ -f "$F/cwd/$p" ] && printf "p%s\\nfcwd\\nn%s\\n" "$p" "$(cat "$F/cwd/$p")"; done; exit 0',
     "xcrun": 'cat "$F/sims"',
+    # the real xcodebuild must never run in a test: this one only answers -checkFirstLaunchStatus (exit code from xcode_rc, default 0) and logs every call
+    "xcodebuild": 'echo "$*" >> "$F/xcodebuild_calls"; [ "$*" = -checkFirstLaunchStatus ] || exit 64; [ -f "$F/xcode_hang" ] && { echo $$ >> "$F/fake_pids"; exec /bin/sleep 600; }; exit "$(cat "$F/xcode_rc" 2>/dev/null || echo 0)"',
+    # orca stands for the Orca CLI that posts to Slack: logs its arguments and the text, answers orca_rc (default 0), orca_sleep seconds late
+    "orca": 'echo "$*" >> "$F/orca_calls"; [ "$4" = --text-file ] && cp "$5" "$F/orca_text_$(wc -l < "$F/orca_calls" | tr -d " ")"; [ -f "$F/orca_sleep" ] && /bin/sleep "$(cat "$F/orca_sleep")"; exit "$(cat "$F/orca_rc" 2>/dev/null || echo 0)"',
     "memory_pressure": 'echo "System-wide memory free percentage: $(cat "$F/mem")%"',
 }
 
@@ -88,7 +108,7 @@ class World:
 
     def popen(self, *args, cwd="/Users/u/work/Me", script="check.sh", **env):
         run = 'pwd() { echo "$FAKE_PWD"; }; export -f pwd; exec "$0" "$@"'
-        e = {"PATH": f"{self.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.dir, "F": self.f, "FAKE_PWD": self.at(cwd), "USAGE_PCT": "10", "LC_ALL": "en_US.UTF-8", **env}
+        e = {"PATH": f"{self.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.dir, "F": self.f, "FAKE_PWD": self.at(cwd), "USAGE_PCT": "10", "LC_ALL": "en_US.UTF-8", **env}
         return subprocess.Popen(["/bin/bash", "-c", run, f"{self.d}/{script}", *args], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.dir)
 
     def run(self, *args, **kw):
@@ -523,7 +543,7 @@ class Ordered(unittest.TestCase):
         w.settings(preset="fifo", build=2)
         job = ('"$D/check.sh" build --wait > /dev/null || exit 1; echo "$(python3 -c "import time;print(time.time())") 1" >> "$F/log"; /bin/sleep 0.5; '
                '/bin/sleep 1 & echo > "$F/run/$!"; wait $!; echo "$(python3 -c "import time;print(time.time())") -1" >> "$F/log"')
-        env = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "D": w.d, "HOME": w.dir}
+        env = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "D": w.d, "HOME": w.dir}
         ps = [subprocess.Popen(["/bin/bash", "-c", job], env=env, cwd=w.dir, stderr=subprocess.PIPE, text=True) for _ in range(8)]
         for p in ps:
             self.assertEqual((p.communicate(timeout=90)[1], p.returncode), ("", 0))
@@ -691,7 +711,7 @@ class Gate(unittest.TestCase):
             with self.subTest((shell, sig)):
                 w = self.full(clock=False)
                 w.settings(preset="fifo")
-                env = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "HOME": w.dir, "LC_ALL": "en_US.UTF-8"}
+                env = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "HOME": w.dir, "LC_ALL": "en_US.UTF-8"}
                 command = f"'{w.d}/gate.sh' build 600 && exit 75\necho HEAVY-STARTED"
                 p = subprocess.Popen([shell, "-c", command], env=env, cwd=w.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
                                      preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
@@ -738,7 +758,7 @@ class Gate(unittest.TestCase):
         """If only the calling shell dies, the gate stops by itself instead of keeping a place in line."""
         w = self.full(clock=False)
         w.settings(preset="fifo")
-        env = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "HOME": w.dir, "LC_ALL": "en_US.UTF-8"}
+        env = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f, "HOME": w.dir, "LC_ALL": "en_US.UTF-8"}
         p = subprocess.Popen(["/bin/zsh", "-c", f"'{w.d}/gate.sh' build 600 && exit 75\necho HEAVY-STARTED"], env=env, cwd=w.dir,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
 
@@ -945,7 +965,7 @@ class GradleBuilds(unittest.TestCase):
 
 class Autoscale(unittest.TestCase):
     def go(self, w, *args):
-        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", *args], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", *args], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
         self.assertEqual(p.stderr, "")
         with open(f"{w.d}/limits.env") as f:
             return p.returncode, dict(re.findall(r"^(\w+)=(\d+)", f.read(), re.M))
@@ -1107,11 +1127,11 @@ class DefaultSlots(unittest.TestCase):
     def test_autoscale_starts_from_the_machine_defaults(self):
         w = World(self)
         self.sysctl(w, 24, 64 * 2**30)
-        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertRegex(p.stdout, r"^KEEP emulators 4.4, builds 5.5 ")
         w.write("limits.env", "MAX_EMU=3\n")
-        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
         self.assertRegex(p.stdout, r"^KEEP emulators 3.3, builds 5.5 ")
 
 
@@ -1266,7 +1286,7 @@ class ProjectName(unittest.TestCase, Repos):
                 path = f"{w.dir}/work/Folder"
                 os.makedirs(path)
                 self.assertEqual(self.named(w, path), "Folder")
-                self.assertEqual(self.py(w, path, PATH=f"{w.f}/bin:/usr/bin:/bin"), "Folder")
+                self.assertEqual(self.py(w, path, PATH=f"{w.f}/bin:{POISON}:/usr/bin:/bin"), "Folder")
 
     def without_timeout_command(self, w):
         """PATH of a Mac without the timeout command (no /usr/bin/timeout on PATH). The other /usr/bin tools stay."""
@@ -1297,7 +1317,7 @@ class ProjectName(unittest.TestCase, Repos):
                 self.assertGreaterEqual(time.time() - t, 0.9)         # it really waited a second (not a fake that ended at once)
         with mock.patch.object(ticket, "GIT_TIMEOUT", 1):
             t = time.time()
-            self.assertEqual(self.py(w, path, PATH=f"{w.f}/bin:/usr/bin:/bin"), "Slow")
+            self.assertEqual(self.py(w, path, PATH=f"{w.f}/bin:{POISON}:/usr/bin:/bin"), "Slow")
             self.assertLess(time.time() - t, 8)
             self.assertGreaterEqual(time.time() - t, 0.9)
 
@@ -1384,7 +1404,7 @@ class ProjectName(unittest.TestCase, Repos):
         self.assertEqual(self.named(w, path, **env), "Repo")
         self.assertEqual(seen(), set(self.KEPT))
         os.unlink(f"{w.f}/gitenv")
-        with mock.patch.dict(os.environ, {**env, "PATH": f"{w.f}/bin:/usr/bin:/bin", "F": w.f, "HOME": w.dir}, clear=True):
+        with mock.patch.dict(os.environ, {**env, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin", "F": w.f, "HOME": w.dir}, clear=True):
             self.assertEqual(ticket.project_of_dir(path), "Repo")   # replace the whole environment with this test's (so no GIT_* leaks in)
         self.assertEqual(seen(), set(self.KEPT))
 
@@ -1797,18 +1817,18 @@ class HumanText(unittest.TestCase):
     def test_autoscale_wait_report_usage_gate_in_english(self):
         w = Autoscale.world(self, "WAIT_COUNT")
         for args in (("--dry-run",), ()):
-            p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", *args], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+            p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", *args], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
             self.check((p.stdout + p.stderr).splitlines(), f"autoscale {args}")
         for name in ("limits.env", "changes.log"):
             with open(f"{w.d}/{name}", encoding="utf-8") as f:
                 self.check(f.read().splitlines(), name)
         w = Autoscale.world(self, "WAIT_LOAD", limits="MAX_EMU=2\nMAX_BUILD=3\n")
         w.settings()
-        subprocess.run([sys.executable, f"{w.d}/autoscale.py"], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+        subprocess.run([sys.executable, f"{w.d}/autoscale.py"], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
         with open(f"{w.d}/limits.env", encoding="utf-8") as f:
             self.check(f.read().splitlines(), "limits.env with settings")
         w.settings(auto=False)
-        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, f"{w.d}/autoscale.py", "--dry-run"], env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f}, capture_output=True, text=True)
         self.check(p.stdout.splitlines(), "auto off")
         w.write("history.log", f"{T0} build WAIT_COUNT 1 0 0 0 A 5\n{T0 + 60} build OK 1 0 0 0 A 5\n{T0 + 100} build WAIT_COUNT 1 0 0 0 B 6\n")
         p = subprocess.run([sys.executable, f"{w.d}/wait_report.py"], capture_output=True, text=True)
@@ -1831,7 +1851,7 @@ class IfDue(unittest.TestCase):
 
     def tune(self, w, wait=True):
         p = subprocess.Popen([sys.executable, f"{w.d}/autoscale.py", "--if-due", "5400"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             env={**os.environ, "PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f})
+                             env={**os.environ, "PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "F": w.f})
         return (p.communicate(timeout=60), p.returncode) if wait else p
 
     def read(self, w, name):
@@ -2129,7 +2149,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
             return []
 
     def helper(self, w, **env):
-        e = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, **env}
+        e = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, **env}
         return subprocess.Popen([sys.executable, f"{w.d}/ticket.py", "simctl-booted"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_hang_returns_in_time_and_leaves_nothing(self):
@@ -2290,7 +2310,7 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
     def test_a_signal_the_caller_ignores_stays_ignored(self):
         w = self.world()
         w.put("hang", "")
-        e = {"PATH": f"{w.f}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, "MAC_LOAD_SIMCTL_TIMEOUT": "2"}
+        e = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, "MAC_LOAD_SIMCTL_TIMEOUT": "2"}
         p = subprocess.Popen([sys.executable, f"{w.d}/ticket.py", "simctl-booted"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))   # like nohup
         self.addCleanup(p.kill)
@@ -2400,6 +2420,585 @@ exit "$(cat "$F/rc" 2>/dev/null || echo 0)"
                 self.assertIn(" SIM=?", out)
                 self.assertEqual(self.pids(w), [], "the fake simctl must not run without the limit")
 
+
+class LeftoverFirstLaunch(unittest.TestCase):
+    """When the simctl limit fires (or simctl ends), a stuck `xcodebuild -runFirstLaunch` that simctl started must go too, also one
+    that left the process group and one whose parent is already gone (PPID 1: what was seen after the Xcode update 27.3).
+    The real xcrun and xcodebuild are never started: fakes, and the "stuck xcodebuild" is a perl that has the argv of one.
+
+    Test list (written before the code):
+      alive child, own session, simctl hangs     gone after the timeout (the walk through the children)
+      simctl ends first, child left in its own session (PPID 1)    gone, the simulator count is still right
+      simctl hangs, the child's parent is already gone (PPID 1), own session    gone after the timeout
+      simctl fails (exit 1) and leaves one       gone
+      not touched: an xcodebuild -runFirstLaunch of this user that started before simctl, an xcodebuild with other arguments"""
+
+    FAKE = """#!/bin/bash
+echo $$ >> "$F/fake_pids"
+# a fake `xcodebuild -runFirstLaunch` in its own session; the subshell ends at once, so its parent is launchd (PPID 1)
+stuck() {
+  ( /usr/bin/perl -e 'use POSIX qw(setsid); setsid(); exec { "/usr/bin/perl" } $ARGV[0], "-e", "sleep 600", "--", "-runFirstLaunch"' "$F/bin/xcodebuild" </dev/null >/dev/null 2>&1 &
+    echo $! >> "$F/fake_pids"; p=$!
+    for i in $(seq 40); do /bin/ps -p $p -o command= | grep -q 'xcodebuild -e sleep' && break; /bin/sleep 0.05; done )
+}
+# the same, but it stays a child of this script (not in its own session)
+alive_child() {
+  ( exec -a "$F/bin/xcodebuild" /usr/bin/perl -e 'sleep 600' -- -runFirstLaunch ) </dev/null >/dev/null 2>&1 &
+  echo $! >> "$F/fake_pids"; p=$!
+  for i in $(seq 40); do /bin/ps -p $p -o command= | grep -q 'xcodebuild -e sleep' && break; /bin/sleep 0.05; done
+}
+case "$MODE" in
+  alive_hang) alive_child; exec /bin/sleep 600 ;;
+  ends_first) stuck; cat "$F/sims"; exit 0 ;;
+  orphan_hang) stuck; exec /bin/sleep 600 ;;
+  fails) stuck; exit 1 ;;
+esac
+"""
+    world = SimctlTimeout.world
+    pids, alive, gone, reap, timed, gate_log = (SimctlTimeout.pids, SimctlTimeout.alive, SimctlTimeout.gone, SimctlTimeout.reap,
+                                                SimctlTimeout.timed, SimctlTimeout.gate_log)
+    U1 = SimctlTimeout.U1
+
+    def scene(self, mode, **state):
+        w = self.world(**state)
+        w.put("real_ps", "")   # the process list of the sweep is the real one: the fake processes below are real
+        w.put("bin/xcrun", f'#!/bin/bash\nMODE={mode}\n' + self.FAKE.split("\n", 1)[1])
+        os.chmod(f"{w.f}/bin/xcrun", 0o755)
+        return w
+
+    def run_check(self, w, **env):
+        return self.timed(w, "build", MAC_LOAD_SIMCTL_TIMEOUT="2", **env)
+
+    def test_alive_child_of_a_hanging_simctl_goes_with_it(self):
+        w = self.scene("alive_hang")
+        rc, out, err, took = self.run_check(w)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" SIM=?", out)
+        self.assertGreaterEqual(len(self.pids(w)), 2, "the fake child never started")
+        self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_child_left_behind_when_simctl_ends_first(self):
+        w = self.scene("ends_first", sims=[self.U1])
+        rc, out, err, took = self.run_check(w)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("emulators=1/", out)
+        self.assertNotIn("SIM=", out)
+        self.assertGreaterEqual(len(self.pids(w)), 2, "the fake child never started")
+        self.assertTrue(self.gone(w), f"left over (PPID 1 after simctl ended): {self.alive(w)}")
+
+    def test_child_whose_parent_is_already_gone_when_simctl_hangs(self):
+        w = self.scene("orphan_hang")
+        rc, out, err, took = self.run_check(w)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" SIM=?", out)
+        self.assertGreaterEqual(len(self.pids(w)), 2, "the fake child never started")
+        self.assertTrue(self.gone(w), f"left over (PPID 1 before the timeout): {self.alive(w)}")
+
+    def test_child_left_behind_when_simctl_fails(self):
+        w = self.scene("fails")
+        rc, out, err, took = self.run_check(w)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.gone(w), f"left over: {self.alive(w)}")
+
+    def test_what_started_before_simctl_or_has_other_arguments_is_not_touched(self):
+        w = self.scene("orphan_hang")
+        mine = []
+        for args in ("-runFirstLaunch", "-list"):   # this user's own earlier runFirstLaunch, and a different xcodebuild call
+            p = subprocess.Popen(["/bin/bash", "-c", f'exec -a "$F/bin/xcodebuild" /usr/bin/perl -e "sleep 600" -- {args}'],
+                                 env={"F": w.f, "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)   # (cleanups run last to first: kill, then wait)
+            mine.append(p)
+        time.sleep(3.2)   # they are older than the simctl call by more than the one or two seconds of slack
+        rc, out, err, took = self.run_check(w)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([p.poll() for p in mine], [None, None], "a process that was not started by simctl was killed")
+        stuck = [p for p in self.pids(w) if p not in [q.pid for q in mine]]
+        self.assertTrue(stuck)
+        self.assertTrue(wait_for(lambda: not [p for p in self.alive(w) if p not in [q.pid for q in mine]], 3))
+
+
+class FirstLaunchGate(unittest.TestCase):
+    """Until `xcodebuild -checkFirstLaunchStatus` says 0, simctl is not started at all (every call of it starts another stuck
+    `xcodebuild -runFirstLaunch`): simulators count as 0, check.sh adds `SIM=? SIM_WHY=...`, gate.log gets a line and one alert is posted.
+    The real xcodebuild, xcrun and orca are never started: fakes first on PATH (xcode_rc and orca_rc files set their exit codes).
+
+    Test list (written before the code):
+      done (0)             simctl is asked as before, no SIM field, no gate.log line, no alert state, only -checkFirstLaunchStatus was run
+      not done (69)        simctl never started, 0 simulators, SIM=? SIM_WHY=xcode_first_launch_not_done, one gate.log line, exit codes of the helper
+                           (5), the same through gate.sh --sim
+      cache                kept for 60 s (59 s kept, 60 s asked again), a future time, garbage, an empty file and a missing file are asked again
+      alert                one post per episode however many calls (also 8 at once); text has the mention and the command; goes away when the status is 0
+                           and then a new episode posts again; a failed post is tried again after 300 s, not on every call; no alert.json / a broken
+                           one posts nothing and breaks nothing; a broken state file does not break anything
+      hangs                a status check that never ends is cut at 5 s, killed, simctl not started, SIM_WHY=xcode_status_unknown, no alert, cached
+      cannot start         no xcodebuild at all: simctl is asked as before
+      slow Slack           the caller never waits for the post
+      no queue folder      (cannot be written): the marker and the exit code still work"""
+
+    world, pids, alive, gone, reap, timed, gate_log, helper = (SimctlTimeout.world, SimctlTimeout.pids, SimctlTimeout.alive, SimctlTimeout.gone,
+                                                                SimctlTimeout.reap, SimctlTimeout.timed, SimctlTimeout.gate_log, SimctlTimeout.helper)
+    FAKE, U1, U2 = SimctlTimeout.FAKE, SimctlTimeout.U1, SimctlTimeout.U2
+    CONF = {"place": "slack:TEST:CHAN", "mention": "<@UTEST>"}
+
+    def lines(self, w, name):
+        try:
+            with open(f"{w.f}/{name}") as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def alerting(self, w, **state):
+        w.write("alert.json", self.CONF)
+        w.state(**state)
+        return w
+
+    def forget(self, w):
+        """a minute later: the status is asked again"""
+        try:
+            os.unlink(f"{w.d}/queue/.xcode-status")
+        except OSError:
+            pass
+
+    def call(self, w):
+        p = self.helper(w)
+        out, err = p.communicate(timeout=30)
+        return p.returncode, out, err
+
+    def posts(self, w, n=1, wait=10):
+        """True once the fake orca has been called n times (the post is made by a detached process)"""
+        return wait_for(lambda: len(self.lines(w, "orca_calls")) >= n, wait)
+
+    def quiet(self, w):
+        time.sleep(1.0)   # a second post would have come by now
+
+    def state(self, w, kind="xcode"):
+        try:
+            with open(f"{w.d}/queue/.alert-{kind}") as f:
+                return f.read().split()
+        except OSError:
+            return None
+
+    def test_done_asks_simctl_as_before(self):
+        w = self.world(sims=[self.U1, self.U2])
+        rc, out, err, took = self.timed(w, "build")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("emulators=2/", out)
+        self.assertNotIn("SIM", out)
+        self.assertEqual(self.lines(w, "xcodebuild_calls"), ["-checkFirstLaunchStatus"])
+        self.assertEqual(self.gate_log(w), [])
+        self.assertEqual([n for n in os.listdir(f"{w.d}/queue") if n.startswith(".alert")], [])
+        self.assertEqual(self.lines(w, "orca_calls"), [])
+
+    def test_not_done_does_not_start_simctl(self):
+        for kind in ("worker", "build", "emulator", "test"):
+            with self.subTest(kind):
+                w = self.world(sims=[self.U1])
+                w.put("xcode_rc", "69")
+                rc, out, err, took = self.timed(w, kind)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("emulators=0/", out)
+                self.assertRegex(out, r" project=\S+ SIM=\? SIM_WHY=xcode_first_launch_not_done\b")
+                self.assertEqual(self.pids(w), [], "simctl was started")
+                self.assertLess(took, 6)
+                log = [l for l in self.gate_log(w) if "ALERT_NOT_SENT" not in l]   # (no alert.json here: the alert says so in its own line)
+                self.assertEqual(len(log), 1, log)
+                self.assertRegex(log[0], r"^\d+ XCODE_FIRST_LAUNCH_NOT_DONE xcodebuild -checkFirstLaunchStatus exit 69, simctl not started, simulators counted as 0$")
+                self.assertEqual(self.lines(w, "xcodebuild_calls"), ["-checkFirstLaunchStatus"])
+        w = self.world(sims=[self.U1])
+        w.put("xcode_rc", "69")
+        p = self.helper(w)
+        self.assertEqual((p.communicate(timeout=20)[0], p.returncode), (b"", 5))
+
+    def test_gate_sh_sim_does_not_start_simctl_either(self):
+        w = self.world()
+        w.put("sims", f"== Devices ==\n-- iOS 26.5 --\n    iPhone 17 ({self.U1}) (Booted) \n")
+        w.write("limits.env", "MAX_EMU=1\nMAX_BUILD=3\n")
+        w.put("xcode_rc", "69")
+        rc = w.run("emulator", "3", "--sim", "iPhone 17", script="gate.sh", WAIT_MAX="3")[0]
+        self.assertEqual(self.pids(w), [], "simctl was started")
+        self.assertEqual(rc, 1)   # check.sh counts 0 simulators, so the one slot is free: go ahead
+
+    def test_the_answer_is_kept_for_60_seconds(self):
+        w = self.world()
+        w.put("xcode_rc", "69")
+        os.makedirs(f"{w.d}/queue", exist_ok=True)
+        for what, text, asked in (("58 s old", "{now}-58 69", 0), ("61 s old", "{now}-61 69", 1), ("a future time", "{now}+500 69", 1), ("garbage", "abc def", 1),
+                                  ("empty", "", 1), ("three words", "1 2 3", 1), ("no code", "{now}", 1)):
+            with self.subTest(what):
+                try:
+                    os.unlink(f"{w.f}/xcodebuild_calls")
+                except OSError:
+                    pass
+                now = int(time.time())
+                w.write("queue/.xcode-status", text.replace("{now}-58", str(now - 58)).replace("{now}-61", str(now - 61)).replace("{now}+500", str(now + 500)).replace("{now}", str(now)) + "\n")
+                self.call(w)
+                self.assertEqual(len(self.lines(w, "xcodebuild_calls")), asked)
+
+    def test_the_boundary_is_60_seconds_exactly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            def fake(argv, limit):
+                calls.append(argv)
+                return 69, "ok"
+            with mock.patch.object(ticket, "QUEUE", tmp), mock.patch.object(ticket, "run_limited", fake):
+                for age, asked in ((0, 0), (59, 0), (60, 1), (61, 1), (-1, 1)):
+                    del calls[:]
+                    with open(f"{tmp}/.xcode-status", "w") as f:
+                        f.write(f"{1000000 - age} 69\n")
+                    self.assertEqual(ticket.xcode_status(1000000), 69, age)
+                    self.assertEqual(len(calls), asked, f"{age} seconds old")
+
+    def test_a_status_check_that_cannot_start_lets_simctl_go_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ticket, "QUEUE", tmp), mock.patch.object(ticket, "GATE_LOG", f"{tmp}/gate.log"):
+                self.assertEqual(ticket.run_limited([f"{tmp}/no-such-xcodebuild", "-checkFirstLaunchStatus"], 1), (None, "fail"))
+                with mock.patch.object(ticket, "run_limited", lambda argv, limit: (None, "fail")):
+                    self.assertEqual((ticket.xcode_status(5), ticket.xcode_gate()), (None, 0))
+                self.assertEqual(os.listdir(tmp), [])   # nothing remembered, nothing alerted
+
+    def test_one_alert_per_episode_and_it_says_what_to_do(self):
+        w = self.alerting(self.world(sims=[self.U1]))
+        w.put("xcode_rc", "69")
+        for i in range(3):
+            self.forget(w)
+            self.assertEqual(self.call(w)[0], 5)
+            if i == 0:
+                self.assertTrue(self.posts(w))
+        self.quiet(w)
+        self.assertEqual(self.lines(w, "orca_calls"), [f"slack post slack:TEST:CHAN --text-file {w.d}/queue/.alert-xcode.txt"])
+        text = "".join(self.lines(w, "orca_text_1"))
+        for part in ("<@UTEST>", "sudo xcodebuild -runFirstLaunch", "exit 69"):
+            self.assertIn(part, text)
+        self.assertEqual(hangul(text), [])
+        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "posted"), self.state(w))
+        log = self.gate_log(w)
+        self.assertEqual([l.split()[1] for l in log], ["XCODE_FIRST_LAUNCH_NOT_DONE", "ALERT_POSTED"], log)   # the lines come once, not on every call
+        self.assertFalse(os.path.exists(f"{w.d}/queue/.alert-xcode.txt"), "the text file is not kept")
+
+    def test_eight_checks_at_once_post_once(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        ps = [self.helper(w) for _ in range(8)]
+        self.addCleanup(lambda: [p.kill() for p in ps])
+        for p in ps:
+            p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 5)
+        self.assertTrue(self.posts(w))
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 1)
+        self.assertEqual(len([l for l in self.gate_log(w) if "XCODE_FIRST_LAUNCH_NOT_DONE" in l]), 1)
+
+    def test_when_the_status_is_0_again_the_episode_ends_and_the_next_one_posts_again(self):
+        w = self.alerting(self.world(sims=[self.U1]))
+        w.put("xcode_rc", "69")
+        self.call(w)
+        self.assertTrue(self.posts(w))
+        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "posted"))
+        w.put("xcode_rc", "0")
+        self.forget(w)
+        rc, out, err = self.call(w)
+        self.assertEqual((rc, self.U1.encode() in out), (0, True), err)   # simctl is asked again
+        self.assertIsNone(self.state(w), "the state of the episode is cleared")
+        w.put("xcode_rc", "69")
+        self.forget(w)
+        self.call(w)
+        self.assertTrue(self.posts(w, 2), "a new episode posts again")
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 2)
+
+    def test_a_failed_post_is_tried_again_later_not_on_every_call(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        w.put("orca_rc", "1")   # what `orca slack post` does outside a bot's chat
+        self.call(w)
+        self.assertTrue(self.posts(w))
+        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "failed"), self.state(w))
+        for _ in range(2):
+            self.forget(w)
+            self.call(w)
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 1, "tried again within 5 minutes")
+        start = self.state(w)[2]
+        w.write("queue/.alert-xcode", f"failed {int(time.time()) - 301} {start} 69\n")   # five minutes later, from a bot's chat
+        w.put("orca_rc", "0")
+        self.forget(w)
+        self.call(w)
+        self.assertTrue(self.posts(w, 2))
+        self.assertTrue(wait_for(lambda: (self.state(w) or [""])[0] == "posted"), self.state(w))
+        w.write("queue/.alert-xcode", f"posted {int(time.time()) - 5000} {start} 69\n")
+        self.forget(w)
+        self.call(w)
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 2, "a posted alert is not posted again")
+        self.assertIn("ALERT_NOT_SENT", "".join(self.gate_log(w)))
+
+    def test_without_a_usable_alert_json_nothing_is_posted_and_nothing_breaks(self):
+        for what, conf in (("missing", None), ("not json", "{{{"), ("a list", "[]"), ("no mention", '{"place": "x"}'), ("number", '{"place": 5, "mention": "m"}'),
+                           ("empty", '{"place": "", "mention": "m"}'), ("null", "null")):
+            with self.subTest(what):
+                w = self.world()
+                w.put("xcode_rc", "69")
+                if conf is not None:
+                    w.write("alert.json", conf)
+                rc, out, err = self.call(w)
+                self.assertEqual((rc, err), (5, b""))
+                self.assertTrue(wait_for(lambda: "ALERT_NOT_SENT" in "".join(self.gate_log(w))), self.gate_log(w))
+                self.assertEqual(self.lines(w, "orca_calls"), [])
+
+    def test_a_broken_state_file_is_survived(self):
+        for what, text in (("garbage", "x y z w\n"), ("empty", ""), ("big", "pending " + "9" * 5000), ("negative", "failed -5 -5 -5\n"), ("three words", "failed 1 2\n")):
+            with self.subTest(what):
+                w = self.alerting(self.world())
+                w.put("xcode_rc", "69")
+                os.makedirs(f"{w.d}/queue")
+                w.write("queue/.alert-xcode", text)
+                rc, out, err = self.call(w)
+                self.assertEqual((rc, err), (5, b""))
+                self.assertTrue(self.posts(w), "a state that cannot be read counts as a failed try long ago")
+
+    def test_a_status_check_that_hangs_is_cut_and_does_not_alert(self):
+        w = self.alerting(self.world(sims=[self.U1]))
+        w.put("xcode_hang", "")
+        rc, out, err, took = self.timed(w, "build")
+        self.assertEqual(rc, 0, err)
+        self.assertGreaterEqual(took, 4)
+        self.assertLessEqual(took, 10)
+        self.assertRegex(out, r" SIM=\? SIM_WHY=xcode_status_unknown\b")
+        self.assertIn("emulators=0/", out)
+        self.assertTrue(self.gone(w), f"the hung status check was left running: {self.alive(w)}")
+        self.quiet(w)
+        self.assertEqual(self.lines(w, "orca_calls"), [], "a hang does not say that first launch is not done")
+        log = self.gate_log(w)
+        self.assertEqual(len(log), 1, log)
+        self.assertRegex(log[0], r"^\d+ XCODE_STATUS_UNKNOWN ")
+        rc, out, err, took = self.timed(w, "build")   # the answer is kept: no new wait of 5 seconds
+        self.assertLess(took, 4)
+        self.assertEqual(len(self.lines(w, "xcodebuild_calls")), 1)
+        self.assertEqual(len(self.gate_log(w)), 1)
+
+    def test_the_caller_never_waits_for_slack(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        w.put("orca_sleep", "6")
+        rc, out, err, took = self.timed(w, "build")   # run() reads until the pipe closes: a sender that kept it would make this wait
+        self.assertEqual(rc, 0, err)
+        self.assertLess(took, 4, "check.sh waited for the post")
+
+    def test_a_queue_folder_that_cannot_be_written_still_gives_the_marker(self):
+        w = self.alerting(self.world())
+        w.put("xcode_rc", "69")
+        w.write("queue", "this is a file, not a folder")
+        rc, out, err, took = self.timed(w, "build")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(" SIM_WHY=xcode_first_launch_not_done", out)
+        self.quiet(w)
+        self.assertEqual(self.lines(w, "orca_calls"), [], "without a memory of the episode nothing is posted")
+        self.assertNotIn("Traceback", err)
+
+    def test_the_text_names_no_one_but_the_configured_mention(self):
+        text = ticket.alert_text("xcode", 69, "<@UTEST>") + ticket.alert_text("flood", 25, "<@UTEST>")
+        self.assertEqual(hangul(text), [])
+        self.assertEqual(re.findall(r"<@\w+>", text), ["<@UTEST>", "<@UTEST>"])
+
+
+class FloodWatch(unittest.TestCase):
+    """More than 20 `xcodebuild -runFirstLaunch` of this user are waiting (1,037 piled up in 17 hours): terminate them and alert once.
+    Chosen by argv only: the executable is `xcodebuild` or ends in `/xcodebuild` and one argument is exactly `-runFirstLaunch`, owner = this user.
+    The process list is a fake (xps file) that names real harmless processes (sleep), so no real process of this Mac is ever looked at or touched.
+
+    Test list (written before the code):
+      selector     only the right argv of the right user; loginwindow, WindowServer, SecurityAgent, authd, `sudo xcodebuild -runFirstLaunch` (root),
+                   -checkFirstLaunchStatus, a shell that only mentions the words, -runFirstLaunchX and /x/notxcodebuild are not chosen
+      boundary     20 waiting: nothing happens; 21: all terminated and one alert
+      kill         SIGTERM first; one that ignores SIGTERM gets SIGKILL; a pid that is now a younger process is not killed
+      once a minute  a second call within 60 s does nothing
+      episode      one alert per episode (an hour at least), a new one after it ended
+      check.sh     calls it in the background after a decision and does not wait for it"""
+
+    world, gone, gate_log = SimctlTimeout.world, SimctlTimeout.gone, SimctlTimeout.gate_log
+    lines, posts, quiet, state = FirstLaunchGate.lines, FirstLaunchGate.posts, FirstLaunchGate.quiet, FirstLaunchGate.state
+    FAKE, CONF, pids, alive, reap = FirstLaunchGate.FAKE, FirstLaunchGate.CONF, SimctlTimeout.pids, SimctlTimeout.alive, SimctlTimeout.reap
+    UID = os.getuid()
+
+    def row(self, pid, cmd, uid=None, age="05:00"):
+        return f"{pid} {self.UID if uid is None else uid} {age} {cmd}\n"
+
+    def stuck(self, w, n, ignore_term=False):
+        """n real harmless processes, and the process list that shows them as `xcodebuild -runFirstLaunch`"""
+        ps = []
+        for _ in range(n):
+            if ignore_term:
+                p = subprocess.Popen(["/bin/bash", "-c", "trap '' TERM; while :; do /bin/sleep 1; done"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                p = subprocess.Popen(["/bin/sleep", "600"])
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            ps.append(p)
+        if ignore_term:
+            time.sleep(0.5)   # the trap is set
+        return ps
+
+    def listing(self, w, procs, extra=""):
+        w.put("xps", "".join(self.row(p.pid, f"{w.f}/bin/xcodebuild -runFirstLaunch") for p in procs) + extra)
+
+    def watch(self, w, **env):
+        e = {"PATH": f"{w.f}/bin:{POISON}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": w.dir, "F": w.f, **env}
+        p = subprocess.run([sys.executable, f"{w.d}/ticket.py", "watch"], env=e, capture_output=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def dead(self, procs, seconds=8):
+        return wait_for(lambda: all(p.poll() is not None for p in procs), seconds)
+
+    def test_the_selector_takes_exactly_the_stuck_ones(self):
+        me, root = self.UID, 0
+        text = "".join([
+            self.row(10, "xcodebuild -runFirstLaunch"), self.row(11, "/usr/bin/xcodebuild -runFirstLaunch"),
+            self.row(12, "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -runFirstLaunch"), self.row(13, "/x/xcodebuild -foo -runFirstLaunch -bar"),
+            self.row(20, "/usr/bin/xcodebuild -checkFirstLaunchStatus"), self.row(21, "/usr/bin/xcodebuild -runFirstLaunchX"), self.row(22, "/x/notxcodebuild -runFirstLaunch"),
+            self.row(23, "/bin/sh -c pkill -f xcodebuild -runFirstLaunch"), self.row(24, "/usr/bin/grep -runFirstLaunch xcodebuild"), self.row(25, "/usr/bin/xcodebuild"),
+            self.row(26, "/usr/bin/xcodebuild -list"), self.row(27, "vim /x/xcodebuild -runFirstLaunch"), self.row(28, "/x/xcodebuild-runFirstLaunch"),
+            self.row(30, "/usr/bin/sudo xcodebuild -runFirstLaunch", root), self.row(31, "/usr/bin/xcodebuild -runFirstLaunch", root), self.row(32, "/usr/bin/xcodebuild -runFirstLaunch", me + 1),
+            self.row(40, "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow console"), self.row(41, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon"),
+            self.row(42, "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"), self.row(43, "/usr/libexec/authd"),
+            "garbage line\n", "\n", self.row(50, "/usr/bin/xcodebuild -runFirstLaunch", me, "xx:yy"), "x 1 05:00 /usr/bin/xcodebuild -runFirstLaunch\n",
+            self.row(60, "/usr/bin/xcodebuild -runFirstLaunch", me, "1-02:03:04"),
+        ])
+        got = ticket.first_launch_rows(text, me)
+        self.assertEqual([pid for pid, _, _ in got], [10, 11, 12, 13, 60])
+        self.assertEqual(got[-1][1], 86400 + 2 * 3600 + 3 * 60 + 4)
+
+    def test_etime_forms(self):
+        for text, want in (("00:05", 5), ("12:34", 754), ("01:02:03", 3723), ("2-00:00:00", 172800), ("5", None), ("a:b", None), ("", None)):
+            self.assertEqual(ticket.etime_seconds(text), want, text)
+
+    def test_20_are_left_alone_and_21_are_all_terminated_with_one_alert(self):
+        w = World(self, clock=False)
+        w.write("alert.json", self.CONF)
+        procs = self.stuck(w, 20)
+        self.listing(w, procs)
+        self.assertEqual(self.watch(w)[0], 0)
+        self.assertTrue(all(p.poll() is None for p in procs), "20 is not more than 20")
+        self.assertEqual(self.lines(w, "orca_calls"), [])
+        os.unlink(f"{w.d}/queue/.flood-watch")
+        # the rest of the list: 21 stuck ones, plus everything that must never be touched (all real processes too)
+        procs += self.stuck(w, 1)
+        spared = self.stuck(w, 8)
+        names = ["/usr/bin/sudo xcodebuild -runFirstLaunch|0", "/usr/bin/xcodebuild -checkFirstLaunchStatus|", "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow console|",
+                 "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon|", "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent|",
+                 "/usr/libexec/authd|", "/bin/sh -c pkill -f xcodebuild -runFirstLaunch|", "/usr/bin/xcodebuild -runFirstLaunch|1"]
+        extra = ""
+        for p, name in zip(spared, names):
+            cmd, _, uid = name.partition("|")
+            extra += self.row(p.pid, cmd, int(uid) if uid else None)
+        self.listing(w, procs, extra)
+        self.assertEqual(self.watch(w)[0], 0)
+        self.assertTrue(self.dead(procs), "not all of the 21 were terminated")
+        self.assertTrue(all(p.poll() is None for p in spared), "something that is not a stuck runFirstLaunch of this user was killed")
+        self.assertTrue(self.posts(w))
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 1)
+        text = "".join(self.lines(w, "orca_text_1"))
+        self.assertIn("21", text)
+        self.assertIn("<@UTEST>", text)
+        log = self.gate_log(w)
+        self.assertEqual([l.split()[1] for l in log if "XCODE" in l], ["XCODE_FLOOD"], log)
+        self.assertRegex(log[0], r"^\d+ XCODE_FLOOD 21 xcodebuild -runFirstLaunch processes of this user were waiting \(more than 20\), terminated$")
+
+    def test_one_that_ignores_sigterm_gets_sigkill(self):
+        w = World(self, clock=False)
+        procs = self.stuck(w, 21, ignore_term=True)
+        self.listing(w, procs)
+        t = time.time()
+        self.assertEqual(self.watch(w)[0], 0)
+        self.assertTrue(self.dead(procs, 3), "SIGKILL did not follow")
+        self.assertLess(time.time() - t, 10)
+
+    def test_a_pid_that_is_a_younger_process_now_is_not_killed(self):
+        p = self.stuck(None, 1, ignore_term=True)[0]
+        cmd = "/x/xcodebuild -runFirstLaunch"
+        for age_now, killed in ((5000, True), (100, False)):   # it was 1000 seconds old when listed; 100 now means the pid was reused
+            with self.subTest(age_now):
+                q = self.stuck(None, 1, ignore_term=True)[0]
+                text = self.row(q.pid, cmd, age=f"{age_now // 60:02d}:{age_now % 60:02d}")
+                with mock.patch.object(ticket, "ps_text", lambda: text):
+                    ticket.terminate_first_launch([(q.pid, 1000, cmd)], 0.3)
+                self.assertEqual(self.dead([q], 2), killed)
+        p.kill()
+
+    def test_it_looks_once_a_minute(self):
+        w = World(self, clock=False)
+        procs = self.stuck(w, 25)
+        self.listing(w, [])
+        self.assertEqual(self.watch(w)[0], 0)   # looks, finds none
+        self.listing(w, procs)
+        self.assertEqual(self.watch(w)[0], 0)   # within a minute: does not look
+        self.assertTrue(all(p.poll() is None for p in procs))
+        w.write("queue/.flood-watch", f"{int(time.time()) - 61}\n")
+        self.watch(w)
+        self.assertTrue(self.dead(procs))
+        w.write("queue/.flood-watch", f"{int(time.time()) + 900}\n")   # a time in the future is not a reason to wait
+        procs = self.stuck(w, 25)
+        self.listing(w, procs)
+        self.watch(w)
+        self.assertTrue(self.dead(procs))
+
+    def test_one_alert_per_episode(self):
+        w = World(self, clock=False)
+        w.write("alert.json", self.CONF)
+        for round in range(2):
+            procs = self.stuck(w, 22)
+            self.listing(w, procs)
+            self.watch(w)
+            self.assertTrue(self.dead(procs))
+            os.unlink(f"{w.d}/queue/.flood-watch")
+        self.assertTrue(self.posts(w))
+        self.quiet(w)
+        self.assertEqual(len(self.lines(w, "orca_calls")), 1, "the second flood within the hour posted again")
+        self.assertTrue(wait_for(lambda: (self.state(w, "flood") or [""])[0] == "posted"))
+        self.listing(w, [])   # it stopped, but less than an hour has passed: the episode stays
+        self.watch(w)
+        self.assertIsNotNone(self.state(w, "flood"))
+        start = self.state(w, "flood")[2]
+        w.write("queue/.alert-flood", f"posted {int(time.time()) - 4000} {int(time.time()) - 4000} 22\n")   # an hour later and quiet: over
+        os.unlink(f"{w.d}/queue/.flood-watch")
+        self.watch(w)
+        self.assertIsNone(self.state(w, "flood"))
+        procs = self.stuck(w, 22)
+        self.listing(w, procs)
+        os.unlink(f"{w.d}/queue/.flood-watch")
+        self.watch(w)
+        self.assertTrue(self.posts(w, 2), "a new episode posts again")
+
+    def test_without_ps_or_without_a_queue_folder_nothing_breaks(self):
+        w = World(self, clock=False)
+        w.put("no_ps", "")
+        w.state(xps="")
+        for kind in ("empty", "queue is a file"):
+            if kind != "empty":
+                shutil.rmtree(f"{w.d}/queue", True)
+                w.write("queue", "file")
+            rc, out, err = self.watch(w)
+            self.assertEqual((rc, out), (0, b""), err)
+
+    def test_check_sh_starts_it_in_the_background_and_does_not_wait(self):
+        w = self.world()
+        procs = self.stuck(w, 21)
+        self.listing(w, procs)
+        rc, out, err = w.run("build")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.dead(procs, 12), "check.sh did not start the watchdog")
+        self.assertEqual(self.lines(w, "xcodebuild_calls"), ["-checkFirstLaunchStatus"], "the watchdog started xcodebuild")
+        # a slow watchdog (the real ticket.py behind a wrapper whose `watch` takes 6 seconds)
+        shutil.copy(f"{w.d}/ticket.py", f"{w.d}/ticket_real.py")
+        w.write("ticket.py", "import os, runpy, sys, time\nif sys.argv[1:] == ['watch']:\n    time.sleep(6)\n    open(os.environ['F'] + '/watched', 'w').close()\n    sys.exit(0)\n"
+                              "sys.argv[0] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ticket_real.py')\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+        rc, out, err, took = SimctlTimeout.timed(self, w, "build")
+        self.assertEqual(rc, 0, err)
+        self.assertLess(took, 4, "check.sh waited for the watchdog")
+        self.assertTrue(wait_for(lambda: os.path.exists(f"{w.f}/watched"), 10), "the slow watchdog was not started")
+        w.write("ticket.py", "import sys\nsys.exit(2)\n")   # an old or broken ticket.py: the decision still comes
+        self.assertEqual(w.run("worker")[0], 0)
 
 if __name__ == "__main__":
     unittest.main(warnings="ignore")

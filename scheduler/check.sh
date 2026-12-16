@@ -24,6 +24,9 @@
 #   Notices go to stderr as 'NOTE ...' lines. If tickets or the lock cannot be used, it decides with the current method.
 # Known limit: the current method has no slot table and only looks at the counts right now. If two callers both get OK at once they can briefly exceed the limit (the other presets prevent this with the lock and reservations).
 # simctl: limited to 10 seconds by ticket.py simctl-booted; on a timeout simulators count as 0 and SIM=? is added to the output (README.md: "simctl has a time limit").
+#   Before it, ticket.py asks `xcodebuild -checkFirstLaunchStatus` (answer kept 60 s): while Xcode's first-launch tasks are not done simctl is not started at all
+#   (every call would start another stuck `xcodebuild -runFirstLaunch`), simulators count as 0 and `SIM=? SIM_WHY=xcode_first_launch_not_done` is added
+#   (`SIM_WHY=xcode_status_unknown` when the status check itself hangs). One Slack alert per episode; a watchdog terminates more than 20 stuck ones (README.md).
 # Known limit: a simulator cannot be traced to who started it, so it is left out of the project share and only counts toward the Mac total.
 MAX_EMU=2; MAX_BUILD=3; MAX_TEST=4
 D=$(dirname "$0")
@@ -191,6 +194,7 @@ fi
 # One UDID line per booted simulator, in SIMS. simctl can hang (after an Xcode update `xcrun simctl` waits for an admin password for ever),
 # so ticket.py runs it with a limit of 10 seconds and kills its whole process tree on a timeout. A timeout (or a ticket.py that cannot
 # do it) counts as 0 simulators and sets SIM_RC to non-zero, which adds SIM=? to the output; ticket.py writes the line in gate.log.
+# SIM_RC 5 = Xcode's first launch is not done, 6 = the status check did not answer: simctl was not started at all (SIM_WHY says which).
 # Read it before the lock is taken (check()), so a slow simctl never holds the lock others wait for. fd 9 is closed for it.
 read_sims() {
   SIMS=$(python3 "$D/ticket.py" simctl-booted 2>/dev/null 9>&- </dev/null); SIM_RC=$?
@@ -219,6 +223,7 @@ check() {
   busy=0; [ "$fg" -ge $(( cores / 3 )) ] && busy=1
   info="BUSY=$busy load=$load fg=$fg cores=$cores emulators=$emu/$MAX_EMU builds=$build/$MAX_BUILD tests=$test/$MAX_TEST project=${proj:-none}"
   [ "$SIM_RC" -ne 0 ] && info="$info SIM=?"   # simctl did not answer in time: simulators are counted as 0
+  case "$SIM_RC" in 5) info="$info SIM_WHY=xcode_first_launch_not_done" ;; 6) info="$info SIM_WHY=xcode_status_unknown" ;; esac
   [ "$ordered" = 1 ] && info="$info preset=$preset"
   case "$kind" in worker|headless)
     usage=$(python3 "$D/usage_gate.py" "$kind") || { [ $? -eq 3 ] && { say HOLD_USAGE "HOLD $usage ($info)"; return 3; }; }
@@ -291,8 +296,11 @@ nap() {
 # output and close the lock (9). It is an if on purpose: chaining with && into the background leaves a middle shell
 # holding the output, and the caller would wait for the end.
 # An old autoscale.py left over during an update does not know --if-due and would adjust on every call: do not call it.
+# The same for the watchdog of stuck `xcodebuild -runFirstLaunch` (ticket.py watch looks at most once a minute, so most calls end at once). An old ticket.py
+# that does not know it fails and says nothing.
 tune() {
   if grep -q -- --if-due "$D/autoscale.py" 2>/dev/null; then python3 "$D/autoscale.py" --if-due 5400 </dev/null >/dev/null 2>&1 9>&- & fi
+  if [ -f "$D/ticket.py" ]; then python3 "$D/ticket.py" watch </dev/null >/dev/null 2>&1 9>&- & fi
 }
 
 start=$(date +%s); told=0; last_res=; last_at=0

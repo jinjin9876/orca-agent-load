@@ -67,7 +67,7 @@ The cases are in `heavy_cases.json`.
 - With two kinds the waiting time is split (at least 60 seconds each) and `--keep` is added from the second line.
 - The gate lines are always in the order `emulator` → `build` → `test`, whatever the order inside the command. A slot is held while waiting for the next one, so two commands taking them in opposite order would block each other.
 - Not caught: builds inside script files (`scripts/build.sh`, `npm run …`), MCP tools, Codex, commands a person types in a terminal. Call `check.sh` or `quick.py` for these as before.
-- Errors only leave `<time> ERROR <exception type>` in `gate.log`. The command text is not kept. (A simctl timeout leaves `<time> SIMCTL_TIMEOUT ...` there too: see "simctl has a time limit".)
+- Errors only leave `<time> ERROR <exception type>` in `gate.log`. The command text is not kept. (A simctl timeout leaves `<time> SIMCTL_TIMEOUT ...` there too: see "simctl has a time limit". The Xcode first-launch gate and the watchdog leave `XCODE_FIRST_LAUNCH_NOT_DONE`, `XCODE_STATUS_UNKNOWN`, `XCODE_FLOOD`, `ALERT_POSTED` and `ALERT_NOT_SENT` lines.)
 - To skip one command in a hurry, put `MAC_LOAD_GATE=0` in front of it.
 
 Other environment variables `check.sh` looks at (without them it behaves as before):
@@ -81,13 +81,46 @@ Other environment variables `check.sh` looks at (without them it behaves as befo
 
 `xcrun simctl` can hang for ever (after an Xcode update it waits for an admin password, and every call piles up another stuck `xcodebuild -runFirstLaunch`). Everything in this tool that asks simctl which simulators are booted (`check.sh`, and `gate.sh --sim`) goes through `ticket.py simctl-booted`:
 
-- simctl gets **10 seconds**. On a timeout the process group and every process below simctl (also one that left the group) is killed with SIGKILL, so nothing is left behind. The same happens if `ticket.py` is stopped by SIGTERM, SIGINT or SIGHUP while it waits (a signal the caller ignores, like `nohup`'s SIGHUP, stays ignored). In the worst case the whole call takes about 17 seconds: 10 for simctl, up to 5 for the `ps` that finds the children and 2 for the end of the killed process.
+- simctl gets **10 seconds**. On a timeout the process group and every process below simctl (also one that left the group) is killed with SIGKILL, so nothing is left behind. The same happens if `ticket.py` is stopped by SIGTERM, SIGINT or SIGHUP while it waits (a signal the caller ignores, like `nohup`'s SIGHUP, stays ignored). In the worst case the whole call takes about 20 seconds: 10 for simctl, up to 5 for the `ps` that finds the children, 2 for the end of the killed process and up to 3 for the last look at the process list (see below).
 - A timeout counts as **0 simulators**; the check goes on. `check.sh` adds `SIM=?` to its `key=value` line (after `project=`), so callers can see that the simulator count is not known. A simctl that exits non-zero, prints garbage or more than 1MB counts as 0 too, without the `SIM=?` field. Only the lines with a UDID followed by `(Booted)` are counted.
-- The simulators are read **before** `check.sh` takes the shared lock, so a slow simctl never holds up another project's check. While simctl hangs, a `check.sh` call that has to ask simctl can take up to about 17 seconds longer; the next calls within a minute answer at once (see the line about `gate.log` below).
-- One line goes to `gate.log`: `<time> SIMCTL_TIMEOUT simctl timed out after 10s, simulators counted as 0`. At most one a minute, and not once the file is over 256KB. The time of the timeout is also kept in `queue/.simctl-timeout`, and for the next 60 seconds simctl is **not started again**: every call answers 0 simulators and `SIM=?` at once, so a hang costs 10 seconds a minute, not 10 seconds a call. (This memory is the small file, not `gate.log`, so it works with a full or unwritable `gate.log`. If `queue/` cannot be written there is no memory and every call waits as above, up to about 17 seconds.)
+- The simulators are read **before** `check.sh` takes the shared lock, so a slow simctl never holds up another project's check. While simctl hangs, a `check.sh` call that has to ask simctl can take up to about 20 seconds longer; the next calls within a minute answer at once (see the line about `gate.log` below).
+- One line goes to `gate.log`: `<time> SIMCTL_TIMEOUT simctl timed out after 10s, simulators counted as 0`. At most one a minute, and not once the file is over 256KB. The time of the timeout is also kept in `queue/.simctl-timeout`, and for the next 60 seconds simctl is **not started again**: every call answers 0 simulators and `SIM=?` at once, so a hang costs 10 seconds a minute, not 10 seconds a call. (This memory is the small file, not `gate.log`, so it works with a full or unwritable `gate.log`. If `queue/` cannot be written there is no memory and every call waits as above, up to about 20 seconds.)
 - If `ticket.py` is missing or too old to know `simctl-booted`, simctl is not started at all: 0 simulators and `SIM=?`. Copy `ticket.py` before `check.sh` and `gate.sh` (see the install steps).
+- **What simctl started goes too.** After a timeout the whole tree below simctl is killed (also what left its process group). Then, after every simctl call (a timeout, a failure or a normal end), `ticket.py` looks once for this user's `xcodebuild -runFirstLaunch` that **started after the simctl call began** and are still there, for example one that went to its own session and lost its parent (PPID 1, so nothing points back to simctl), and terminates them (SIGTERM, then SIGKILL after a second, only if it is still the same process). One that was already running before (more than 2 seconds before the call) is not touched. The same selection by argv is described under "Stuck `xcodebuild -runFirstLaunch`" below.
 - Known limits: (1) The count is read just before the lock is taken, so in the ordered presets a simulator booted by someone else between the read and the lock (usually a second or two, at most the lock wait of 60 seconds) may be missed once and one more emulator can get `OK` than the limit (the `current` method has always had this kind of gap). (2) simctl runs in its own session, so `SIGTERM`, `SIGINT` and `SIGHUP` to `ticket.py` take it down, but a `SIGKILL` to `ticket.py` (which cannot be caught) leaves the simctl tree running until it ends by itself.
-- The Storage tab and the panel read simctl on their own (`src/`); they are not changed by this.
+- The Storage tab and the panel read simctl on their own (`src/`); they are not changed by this. While Xcode's first launch is not done they can still start stuck `xcodebuild -runFirstLaunch` processes; the watchdog below is what removes those.
+
+## Xcode first launch: simctl is not started until it is done
+
+After an Xcode update `xcodebuild -runFirstLaunch` has to run once (it needs an admin password). Until then every `xcrun simctl` starts another `xcodebuild -runFirstLaunch` that waits for that password for ever, and each of them queues on authd. So **before** `ticket.py simctl-booted` asks simctl, it runs `xcodebuild -checkFirstLaunchStatus` (it answers at once and never asks for a password):
+
+- Exit code 0 = done: simctl is asked as before.
+- Any other code (69 on the Mac this was found on) = not done: simctl is **not started at all**, simulators count as 0, and `check.sh` adds `SIM=? SIM_WHY=xcode_first_launch_not_done` after `project=`. `ticket.py simctl-booted` exits 5 and prints nothing (so `gate.sh --sim` matches no simulator either).
+- The status check gets 5 seconds. If it hangs or is killed (it should not), simctl is not started either and the output has `SIM=? SIM_WHY=xcode_status_unknown` (exit code 6); no alert is posted for that.
+- If `xcodebuild` cannot be started at all (there is no Xcode), nothing is gated: simctl fails fast by itself.
+- The answer is kept for 60 seconds in `queue/.xcode-status` (`<time> <exit code>`; a missing, empty, garbled or future file is asked again). So the status check runs at most once a minute, not on every call. After `sudo xcodebuild -runFirstLaunch` it takes up to a minute until simctl is asked again.
+- `gate.log` gets `<time> XCODE_FIRST_LAUNCH_NOT_DONE xcodebuild -checkFirstLaunchStatus exit 69, simctl not started, simulators counted as 0` once when the episode starts and then at most once every 10 minutes.
+- **One alert per episode.** The first call that sees "not done" creates `queue/.alert-xcode` (`<state> <time of last try> <start> <detail>`; with `O_EXCL`, so calls at the same moment make one) and starts a detached `ticket.py alert-send xcode`. When the status is 0 again the file is deleted and the next "not done" is a new episode.
+
+### Slack alerts (`alert.json`)
+
+The alert is posted with `orca slack post <place> --text-file <file>`. The channel and the person to mention are **not in this repository**: they come from `alert.json` next to `ticket.py`:
+
+```json
+{ "place": "slack:<workspace>:<channel>", "mention": "<@USERID>" }
+```
+
+Without a usable `alert.json` nothing is posted (`gate.log` says `ALERT_NOT_SENT ...`, and the marker in the output still shows). The post is made by a detached process, so a caller never waits for Slack; it has 30 seconds.
+
+**Known limit: `orca slack post` only works from a bot's chat or one of its automation runs.** From a worker or a terminal it refuses at once (exit 1), the state becomes `failed`, and the next call after 5 minutes tries again (so a call from a bot, which `check.sh` gets many times a day, does post it). Nothing here can post from a context that is not a bot. If an alert must not depend on which caller happens to be a bot, post `queue/.alert-*` entries that are not `posted` from one fixed automation run (for example the hourly one), or use a Slack incoming webhook.
+
+## Stuck `xcodebuild -runFirstLaunch`: the watchdog
+
+`check.sh` starts `ticket.py watch` in the background after every decision (the same way as `autoscale.py --if-due`; it never waits for it). It looks at most once a minute (`queue/.flood-watch` holds the time). If **more than 20** `xcodebuild -runFirstLaunch` of **this user** are running it terminates all of them (SIGTERM, then SIGKILL for the ones that are still the same process after 3 seconds), writes `<time> XCODE_FLOOD <n> xcodebuild -runFirstLaunch processes of this user were waiting (more than 20), terminated` to `gate.log` and posts one alert (`queue/.alert-flood`; an episode lasts at least an hour, so a flood that comes back within the hour does not post again).
+
+- **Chosen by argv, never by a name search.** The first word of the command is `xcodebuild` or ends in `/xcodebuild`, and one of the arguments is exactly `-runFirstLaunch`; the owner is the user running the check. So `sudo xcodebuild -runFirstLaunch` (root, the way to fix it) is never touched, nor `xcodebuild -checkFirstLaunchStatus`, `-runFirstLaunchX`, a shell that only mentions the words, `loginwindow`, `WindowServer`, `SecurityAgent` or `authd`. No `pkill -f`. Known limit: an Xcode installed in a path with a space in it does not match (the first word is cut at the space); it is then simply not watched.
+- Before SIGKILL the process is read again: if the pid now shows a different or younger process it is left alone.
+- **Why here and not in the hourly job.** The pile grows with the calls of `check.sh` and the panel, about one a minute (1,037 in 17 hours); `autoscale.py` runs once an hour (and `--if-due` only after 90 minutes), so 60 to 90 would have piled up between two looks. `check.sh` is called all day by every bot, and the watchdog costs a background `python3` start and a `ps` once a minute. An old `ticket.py` that does not know `watch` just fails quietly.
 
 ## Settings: `settings.json`
 
