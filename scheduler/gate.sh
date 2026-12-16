@@ -30,7 +30,8 @@ case "$0" in /*) D=${0%/*} ;; */*) D=$PWD/${0%/*} ;; *) D=$PWD ;; esac
 grep -q WAIT_MAX "$D/check.sh" 2>/dev/null || skip "the check tool is missing or an old version"
 # Booting a simulator that is already booted does not use a new slot. Only when the name or UDID matches as a whole.
 if [ -n "$sim" ]; then
-  xcrun simctl list devices booted 2>/dev/null |
+  # ticket.py runs simctl with a limit of 10 seconds (it can hang); on a timeout nothing is printed, so no simulator matches
+  python3 "$D/ticket.py" simctl-booted 2>/dev/null </dev/null |
     sed -nE '/\(Booted\)/{s/^ +//;h;s/ \([0-9A-Fa-f-]{36}\) \(Booted\).*//p;g;s/.*\(([0-9A-Fa-f-]{36})\) \(Booted\).*/\1/p;}' |
     grep -Fxiq -- "$sim" && exit 1
 fi
